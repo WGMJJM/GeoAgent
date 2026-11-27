@@ -585,19 +585,6 @@ def compact_model_input(
     return view
 
 
-def narrow_model_input(
-    messages: list[dict[str, Any]],
-    definitions: list[dict[str, Any]],
-    *,
-    input_budget_tokens: int,
-    recent_messages: int,
-    recent_results: int,
-    count_tokens: Callable[[str], int] = estimate_tokens,
-) -> list[dict[str, Any]]:
-    """兼容旧调用入口；硬预算失败由调用方报告，不再额外删除上下文。"""
-    return [dict(item) for item in messages]
-
-
 def _completed_tool_batches(messages: list[dict[str, Any]]) -> list[tuple[int, list[dict[str, Any]]]]:
     observations = {item["tool_call_id"] for item in messages if item.get("role") == "tool"
                     and not _unfinished_observation(json.loads(item["content"]))}
@@ -727,7 +714,6 @@ __all__ = [
     "model_input_tokens",
     "compact_model_input",
     "preview_tool_result",
-    "narrow_model_input",
     "tool_visibility",
     "tool_visibility_message",
     "active_tool_references",

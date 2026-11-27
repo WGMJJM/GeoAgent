@@ -44,6 +44,7 @@ testpaths = [
     "tests/test_user_memory.py",
     "tests/test_gis_acceptance.py",
     "tests/test_run_execution.py",
+    "tests/test_model_adapters.py",
 ]
 addopts = "--import-mode=importlib"
 

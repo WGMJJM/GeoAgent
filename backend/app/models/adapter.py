@@ -34,13 +34,7 @@ class ModelResponse(BaseModel):
     finish_reason: str | None = None
 
 
-class ModelStreamChunk(BaseModel):
-    content: str = ""
-    tool_calls: list[dict[str, Any]] = Field(default_factory=list)
-    input_tokens: int | None = None
-    output_tokens: int | None = None
-    model: str | None = None
-    finish_reason: str | None = None
+class ModelStreamChunk(ModelResponse):
     done: bool = False
 
 

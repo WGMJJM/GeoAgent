@@ -53,14 +53,6 @@ class ConversationMemoryService:
         if not include_history:
             return memory, []
         through_message_id = memory.summarized_through_message_id if memory and memory.summary else None
-        if through_message_id is not None and not self.store.message_exists(conversation_id, through_message_id):
-            logger.warning(
-                "conversation_summary_cursor_missing conversation_id=%s cursor=%s; loading all source messages",
-                conversation_id,
-                through_message_id,
-            )
-            memory = memory.model_copy(update={"summary": ""})
-            through_message_id = None
         try:
             history = self.store.list_messages_after(conversation_id, through_message_id)
         except ValueError:
@@ -72,15 +64,6 @@ class ConversationMemoryService:
             memory = memory.model_copy(update={"summary": ""}) if memory is not None else None
             history = self.store.list_messages_after(conversation_id, None)
         return memory, history
-
-    def estimated_history_tokens(self, conversation_id: str, *, user_id: str | None) -> int:
-        if not self._can_access(conversation_id, user_id):
-            return 0
-        memory = self.get(conversation_id, user_id) if user_id else None
-        cursor = memory.summarized_through_message_id if memory and memory.summary else None
-        if cursor is not None and not self.store.message_exists(conversation_id, cursor):
-            cursor = None
-        return self.store.message_token_estimate_total_after(conversation_id, cursor)
 
     def latest_user_message_id(self, conversation_id: str, *, user_id: str | None) -> str | None:
         if not self._can_access(conversation_id, user_id):

@@ -12,7 +12,6 @@ from app.agent.context import (
     _completed_tool_batches,
     compact_model_input,
     model_input_tokens,
-    narrow_model_input,
     prepare_model_messages,
     protected_tool_result_ids,
 )
@@ -426,7 +425,6 @@ async def test_hard_budget_never_deletes_user_or_fresh_read(store, tmp_path, ove
     assert not model.requests
     saved = store.latest_checkpoint(run.id).state["protocol_messages"]
     assert saved == protocol
-    assert narrow_model_input(saved, [], input_budget_tokens=1, recent_messages=1, recent_results=1, count_tokens=len) == saved
 
 
 def test_single_huge_output_preview_preserves_original_and_resources(store):
@@ -676,3 +674,19 @@ def test_summary_cas_rejects_stale_update_and_checkpoint_preserves_state(store):
     state = {"last_attempt_fingerprint": "stable", "consumed_read_ids": ["read"]}
     store.save_checkpoint(Checkpoint(run_id=run.id, phase="model_pending", state={"context_compaction": state}))
     assert store.latest_checkpoint(run.id).state["context_compaction"] == state
+
+
+@pytest.mark.asyncio
+async def test_missing_summary_cursor_reads_original_history(store, tmp_path):
+    loop, request, prepared, _, _ = await make_loop(store, tmp_path)
+    memory = loop.context.conversation_memory.get_or_create(request.conversation_id, request.user_id)
+    assert store.commit_conversation_summary(
+        conversation_id=request.conversation_id, user_id=request.user_id,
+        expected_version=memory.summary_version, expected_through_message_id=None,
+        through_message_id="deleted-message", summary="stale summary",
+        key_facts=[], decisions=[], important_references=[], unresolved_topics=[],
+    )
+    loaded, messages = loop.context.conversation_memory.load_context(request.conversation_id, user_id=request.user_id)
+    assert loaded.summary == ""
+    assert messages[-1].content == request.user_input
+    assert store.get_conversation_memory_for_user(request.conversation_id, request.user_id).summary == "stale summary"

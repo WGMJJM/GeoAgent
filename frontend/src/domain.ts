@@ -76,14 +76,6 @@ export function runLineage(run: Run): RunLineage | null {
   return source ? { kind: source[0], sourceRunId: source[1] as string } : null;
 }
 
-export function lineageSource(run: Run): string | null {
-  return runLineage(run)?.sourceRunId ?? null;
-}
-
-export function lineageKind(run: Run): LineageKind | null {
-  return runLineage(run)?.kind ?? null;
-}
-
 export function lineageLabel(kind: LineageKind | null): string {
   return kind === "continued_from" ? "继续自" : kind === "retry_of" ? "重试自" : kind === "resumed_from" ? "恢复自" : kind === "approved_from" ? "审批继续自" : "";
 }

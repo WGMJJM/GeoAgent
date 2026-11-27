@@ -62,5 +62,6 @@ htmlcov/
 !/backend/tests/test_user_memory.py
 !/backend/tests/test_gis_acceptance.py
 !/backend/tests/test_run_execution.py
+!/backend/tests/test_model_adapters.py
 !/frontend/src/*.test.ts
 !/frontend/src/*.test.tsx

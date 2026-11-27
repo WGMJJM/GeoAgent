@@ -983,15 +983,6 @@ class StateStore:
                 cursor_rowid = int(rows[-1]["_rowid"])
                 yield page
 
-    def message_token_estimate_total_after(self, conversation_id: str, message_id: str | None) -> int:
-        """返回缓存估算总量；只用于读取预检查，不替代所选模型分词器。"""
-
-        return sum(
-            message.token_estimate or 0
-            for page in self.iter_message_pages_after(conversation_id, message_id)
-            for message in page
-        )
-
     def message_exists(self, conversation_id: str, message_id: str) -> bool:
         with self._connect() as db:
             return db.execute(

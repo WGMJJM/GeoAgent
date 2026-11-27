@@ -3,13 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-import ssl
 from typing import Any
 
-from openai import AsyncOpenAI, DefaultAsyncHttpxClient
-
-from app.core.tokens import estimate_tokens
-from app.models.adapter import ModelAdapter, ModelRequest, ModelResponse, ModelStreamChunk
+from app.models.adapter import ModelRequest, ModelResponse, ModelStreamChunk
 from app.models.config import ModelConfig
 from app.models.providers.openai_compatible import (
     _capability,
@@ -18,29 +14,16 @@ from app.models.providers.openai_compatible import (
     _restore_tool_names,
 )
 
+from .common import OpenAIAdapter
 
-class OpenAIResponsesAdapter(ModelAdapter):
+
+class OpenAIResponsesAdapter(OpenAIAdapter):
     """在 GeoAgent 的模型协议与 Responses API 之间转换。"""
 
     def __init__(self, config: ModelConfig) -> None:
         if not config.model or not config.model.strip():
             raise ValueError("Responses API 需要填写模型名称。")
-        self.config = config
-        self.count_tokens("")
-        self.timeout_seconds = config.timeout_seconds
-        self.minimum_reasoning_effort = config.minimum_reasoning_effort
-        self.completion_review_extra_body = config.completion_review_extra_body
-        self.supports_stream = config.supports_stream
-        self.supports_tools = config.supports_tools
-        self.supports_json_object = config.supports_json_object
-        self.supports_structured_output = config.supports_json_object
-        self.supports_json_schema = config.supports_json_schema
-        base_url = config.base_url.strip() if config.base_url and config.base_url.strip() else None
-        http_client = DefaultAsyncHttpxClient(verify=ssl.create_default_context()) if config.use_system_certificates else None
-        self.client = AsyncOpenAI(api_key=config.api_key or "local", base_url=base_url, timeout=config.timeout_seconds, max_retries=0, http_client=http_client)
-
-    def count_tokens(self, value: str) -> int:
-        return estimate_tokens(value, self.config.tokenizer_file)
+        super().__init__(config)
 
     async def complete(self, request: ModelRequest) -> ModelResponse:
         kwargs, alias_to_name = _response_request(self, request)
@@ -98,10 +81,6 @@ class OpenAIResponsesAdapter(ModelAdapter):
                 tool_calls=_restore_tool_names([pending_calls[index] for index in sorted(pending_calls)], alias_to_name),
                 done=True,
             )
-
-    async def close(self) -> None:
-        await self.client.close()
-
 
 def _response_request(adapter: OpenAIResponsesAdapter, request: ModelRequest) -> tuple[dict[str, Any], dict[str, str]]:
     tools, name_to_alias, alias_to_name = _response_tools(request.tools)

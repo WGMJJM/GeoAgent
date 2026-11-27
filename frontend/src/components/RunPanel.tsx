@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Artifact, Dataset, Event, Result, Run, api } from "../api";
-import { childRunsOf, eventRuns, groupRunsByTask, isCancellable, isHumanWaiting, isMainRun, isResumable, isRetryable, lineageKind, lineageLabel, lineageSource, runTitle } from "../domain";
+import { childRunsOf, eventRuns, groupRunsByTask, isCancellable, isHumanWaiting, isMainRun, isResumable, isRetryable, lineageLabel, runLineage, runTitle } from "../domain";
 import { agentLabel, displayEventMessage, eventLabel, findingText, kindLabel, statusLabel } from "../labels";
 import { LineagePanel } from "./LineagePanel";
 import { DatasetPreviewButton, MapViewer } from "./MapViewer";
@@ -60,10 +60,10 @@ export function RunPanel({ selectedDatasetIds = [], onUseDataset, runs, selected
   const renderRun = (run: Run, nested = false) => {
     const humanWaiting = isHumanWaiting(run);
     const cancellable = isCancellable(run);
-    const source = lineageSource(run);
+    const lineage = runLineage(run);
     return <div className={`run-row ${nested ? "nested-run" : ""} ${selectedRunId === run.id ? "selected" : ""}`} key={run.id}>
       <label className="run-check" title={cancellable ? "运行中的记录不能删除" : "选择运行记录"}><input type="checkbox" checked={selectedIds.includes(run.id)} disabled={busy || cancellable} onChange={() => toggleRun(run.id)} aria-label={`选择运行记录 ${run.id}`} /></label>
-      <button className="run-select" onClick={() => void onSelect(run.id)}><span className={`run-state ${run.status.toLowerCase()}`} /><div><b>{runTitle(run)}</b><small>{run.id} · {agentLabel(run.agent_id)} · {run.tool_call_count} 次工具调用</small>{source && <small className="lineage-note">{lineageLabel(lineageKind(run))}：{source}</small>}{run.parent_run_id && <small className="lineage-note">父运行：{run.parent_run_id}</small>}</div><em>{statusLabel(run.status)}</em></button>
+      <button className="run-select" onClick={() => void onSelect(run.id)}><span className={`run-state ${run.status.toLowerCase()}`} /><div><b>{runTitle(run)}</b><small>{run.id} · {agentLabel(run.agent_id)} · {run.tool_call_count} 次工具调用</small>{lineage && <small className="lineage-note">{lineageLabel(lineage.kind)}：{lineage.sourceRunId}</small>}{run.parent_run_id && <small className="lineage-note">父运行：{run.parent_run_id}</small>}</div><em>{statusLabel(run.status)}</em></button>
       <div className="run-actions">{cancellable && <button className="small-action danger" onClick={() => void onCancel(run.id)}>{humanWaiting ? "取消任务" : "取消"}</button>}{isResumable(run) && <button className="small-action" disabled={busy} onClick={() => void onResume(run.id)}>从检查点恢复</button>}{isRetryable(run) && <button className="small-action" disabled={busy} onClick={() => setPendingRetryId((current) => current === run.id ? null : run.id)}>重试原请求</button>}{!cancellable && <button className="small-action danger" disabled={busy} onClick={() => setPendingDeleteId((current) => current === run.id ? null : run.id)}>删除</button>}</div>
       {pendingRetryId === run.id && <div className="run-delete-confirm" role="dialog" aria-label={`确认重试运行 ${run.id}`}><span>将重新发起原请求，可能再次执行已完成的操作。旧运行和结果会保留。</span><div><button type="button" className="small-action" disabled={busy} onClick={() => { setPendingRetryId(null); void onRetry(run.id); }}>确认重试</button><button type="button" className="conversation-confirm-cancel" onClick={() => setPendingRetryId(null)}>取消</button></div></div>}
       {pendingDeleteId === run.id && <div className="run-delete-confirm" role="dialog" aria-label={`确认删除运行 ${run.id}`}><span>删除这条运行记录？</span><div><button type="button" className="conversation-confirm-delete" onClick={() => { setPendingDeleteId(null); void onDelete(run.id); }}>删除</button><button type="button" className="conversation-confirm-cancel" onClick={() => setPendingDeleteId(null)}>取消</button></div></div>}
