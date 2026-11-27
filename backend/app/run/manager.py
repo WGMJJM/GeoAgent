@@ -277,53 +277,23 @@ class RunManager:
             return result
         except TimeoutError:
             self.agent_loop.executor.cancel_run(run.id)
-            await self.cancel_children(run.id)
-            if self.agent_loop.delegation is not None:
-                await self.agent_loop.delegation.record_stopped(run.id)
-            current = self.store.get_run(run.id) or run
-            result = AgentResult(
-                agent_id=current.agent_id,
-                status=AgentResultStatus.BLOCKED,
-                summary="运行超过总执行时间限制，已停止。",
-                error="BUDGET_EXCEEDED",
-                trace_id=current.id,
+            return await self._stop_run(
+                run, status=AgentResultStatus.BLOCKED, error="BUDGET_EXCEEDED",
+                summary="运行超过总执行时间限制，已停止。", event_type="RunDeadlineExceeded",
+                payload={"timeout_seconds": self.execution_timeout_seconds},
             )
-            task = self.store.get_task(current.task_id) if current.task_id and not current.parent_run_id else None
-            persist_result(self.store, current, task, result, run_status=RunStatus.BUDGET_EXCEEDED)
-            await self.agent_loop.trace.emit(current.id, "RunDeadlineExceeded", result.summary, payload={"timeout_seconds": self.execution_timeout_seconds}, agent_id=current.agent_id)
-            self._finished[run.id] = result
-            return result
         except asyncio.CancelledError:
             self.agent_loop.executor.cancel_run(run.id)
-            await self.cancel_children(run.id)
-            if self.agent_loop.delegation is not None:
-                await self.agent_loop.delegation.record_stopped(run.id)
-            current = self.store.get_run(run.id) or run
-            result = AgentResult(
-                agent_id=current.agent_id,
-                status=AgentResultStatus.CANCELLED,
-                summary="运行已取消。",
-                error="CANCELLED",
-                trace_id=current.id,
+            return await self._stop_run(
+                run, status=AgentResultStatus.CANCELLED, error="CANCELLED",
+                summary="运行已取消。", event_type=EventType.RUN_CANCELLED,
             )
-            task = self.store.get_task(current.task_id) if current.task_id and not current.parent_run_id else None
-            persist_result(self.store, current, task, result, run_status=RunStatus.CANCELLED)
-            await self.agent_loop.trace.emit(current.id, EventType.RUN_CANCELLED, result.summary, agent_id=current.agent_id)
-            self._finished[run.id] = result
-            return result
         except Exception as exc:
-            await self.cancel_children(run.id)
-            if self.agent_loop.delegation is not None:
-                await self.agent_loop.delegation.record_stopped(run.id)
-            current = self.store.get_run(run.id) or run
-            result = AgentResult(agent_id=current.agent_id, status=AgentResultStatus.FAILED,
-                                 summary="执行过程中发生异常，运行已停止。", error="RUNTIME_ERROR", trace_id=current.id)
-            task = self.store.get_task(current.task_id) if current.task_id and not current.parent_run_id else None
-            persist_result(self.store, current, task, result)
-            await self.agent_loop.trace.emit(current.id, EventType.RUN_FAILED, result.summary,
-                                            payload={"error_type": type(exc).__name__}, agent_id=current.agent_id)
-            self._finished[run.id] = result
-            return result
+            return await self._stop_run(
+                run, status=AgentResultStatus.FAILED, error="RUNTIME_ERROR",
+                summary="执行过程中发生异常，运行已停止。", event_type=EventType.RUN_FAILED,
+                payload={"error_type": type(exc).__name__},
+            )
         finally:
             latest = self.store.get_run(run.id)
             if latest is not None:
@@ -335,6 +305,21 @@ class RunManager:
             self._active.pop(run.id, None)
             if on_result is not None and run.id in self._finished:
                 await on_result(run.id, self._finished[run.id])
+
+    async def _stop_run(self, run: Run, *, status: AgentResultStatus, error: str,
+                        summary: str, event_type: str, payload: dict | None = None) -> AgentResult:
+        """停止子运行后统一保存终态、事件和可读取结果。"""
+        await self.cancel_children(run.id)
+        if self.agent_loop.delegation is not None:
+            await self.agent_loop.delegation.record_stopped(run.id)
+        current = self.store.get_run(run.id) or run
+        result = AgentResult(agent_id=current.agent_id, status=status, summary=summary,
+                             error=error, trace_id=current.id)
+        task = self.store.get_task(current.task_id) if current.task_id and not current.parent_run_id else None
+        persist_result(self.store, current, task, result)
+        await self.agent_loop.trace.emit(current.id, event_type, summary, payload=payload, agent_id=current.agent_id)
+        self._finished[run.id] = result
+        return result
 
     async def wait(self, run_id: str) -> AgentResult:
         task = self._active.get(run_id)
@@ -402,20 +387,10 @@ class RunManager:
             if self.metrics:
                 self.metrics.increment("runs.cancelled")
             return True
-        await self.cancel_children(run_id)
-        if self.agent_loop.delegation is not None:
-            await self.agent_loop.delegation.record_stopped(run_id)
-        result = AgentResult(
-            agent_id=run.agent_id,
-            status=AgentResultStatus.CANCELLED,
-            summary="运行已取消。",
-            error="CANCELLED",
-            trace_id=run_id,
+        await self._stop_run(
+            run, status=AgentResultStatus.CANCELLED, error="CANCELLED",
+            summary="运行已取消。", event_type=EventType.RUN_CANCELLED,
         )
-        domain_task = self.store.get_task(run.task_id) if run.task_id and not run.parent_run_id else None
-        persist_result(self.store, run, domain_task, result, run_status=RunStatus.CANCELLED)
-        await self.agent_loop.trace.emit(run.id, EventType.RUN_CANCELLED, result.summary, agent_id=run.agent_id)
-        self._finished[run_id] = result
         if self.metrics:
             self.metrics.increment("runs.cancelled")
         return True

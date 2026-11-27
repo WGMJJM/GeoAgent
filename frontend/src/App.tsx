@@ -201,6 +201,14 @@ export function App() {
   };
   const setError = (message: string) => setConversationError(conversationId, message);
 
+  const setRunView = ({ events = [], artifacts = [], result = null }: {
+    events?: Event[]; artifacts?: Artifact[]; result?: Result | null;
+  } = {}) => {
+    setEvents(events);
+    setArtifacts(artifacts);
+    setResult(result);
+  };
+
   const refreshDatasets = async () => {
     const next = await api.datasets();
     setDatasets(next);
@@ -260,9 +268,7 @@ export function App() {
       }));
       if (!isCurrentTarget()) return;
       setMessagesForConversation(id, restored);
-      setResult(null);
-      setEvents([]);
-      setArtifacts([]);
+      setRunView();
     } catch (err) {
       if (isCurrentTarget()) setConversationError(id, errorMessage(err));
     }
@@ -329,9 +335,7 @@ export function App() {
     setUploadingByConversation({});
     setDatasets([]);
     setRuns([]);
-    setEvents([]);
-    setArtifacts([]);
-    setResult(null);
+    setRunView();
     setSelectedRunId(null);
     setReplyToRunId(null);
     setConversationErrors({});
@@ -368,9 +372,7 @@ export function App() {
     window.sessionStorage.setItem("geoagent.conversation_id", id);
     setConversationError(id, "");
     setSelectedRunId(null);
-    setResult(null);
-    setEvents([]);
-    setArtifacts([]);
+    setRunView();
     await loadConversation(id);
   };
 
@@ -383,9 +385,7 @@ export function App() {
       activeConversationRef.current = created.id;
       window.sessionStorage.setItem("geoagent.conversation_id", created.id);
       setMessagesForConversation(created.id, []);
-      setEvents([]);
-      setArtifacts([]);
-      setResult(null);
+      setRunView();
       updateDraft(created.id, emptyDraft());
       setSelectedRunId(null);
       setView("chat");
@@ -437,9 +437,7 @@ export function App() {
         setConversationId(created.id);
         window.sessionStorage.setItem("geoagent.conversation_id", created.id);
         setMessagesForConversation(created.id, []);
-        setResult(null);
-        setEvents([]);
-        setArtifacts([]);
+        setRunView();
         updateDraft(created.id, emptyDraft());
         setSelectedRunId(null);
         setPendingDeleteId(null);
@@ -467,9 +465,7 @@ export function App() {
     try {
       const details = await fetchRunView(runId, runs);
       if (sequence !== runLoadSequence.current || activeConversationRef.current !== targetConversationId) return;
-      setEvents(details.events);
-      setResult(details.result);
-      setArtifacts(details.artifacts);
+      setRunView(details);
     } catch (err) {
       if (sequence === runLoadSequence.current && activeConversationRef.current === targetConversationId) setError(errorMessage(err));
     }
@@ -595,9 +591,7 @@ export function App() {
       if (selectedRunId === runId) {
         background((async () => {
           const details = await fetchRunView(runId, runs);
-          setEvents(details.events);
-          setResult(details.result);
-          setArtifacts(details.artifacts);
+          setRunView(details);
         })());
       }
     } catch (err) {
@@ -624,9 +618,7 @@ export function App() {
       setRuns((current) => current.filter((item) => item.id !== runId));
       if (selectedRunId === runId) {
         setSelectedRunId(null);
-        setEvents([]);
-        setArtifacts([]);
-        setResult(null);
+        setRunView();
       }
     } catch (err) {
       setError(errorMessage(err));
@@ -642,9 +634,7 @@ export function App() {
       setRuns((current) => current.filter((item) => !deleted.has(item.id)));
       if (selectedRunId && deleted.has(selectedRunId)) {
         setSelectedRunId(null);
-        setEvents([]);
-        setArtifacts([]);
-        setResult(null);
+        setRunView();
       }
       if (response.skipped_active.length > 0) setError(`${response.skipped_active.length} 条正在运行的记录未删除，请先取消运行。`);
     } catch (err) {
@@ -669,9 +659,7 @@ export function App() {
       setSelectedRunId(resumed.run_id);
       setView("runs");
       const details = await fetchRunView(resumed.run_id, runs);
-      setResult(details.result ?? resumed.result);
-      setEvents(details.events);
-      setArtifacts(details.artifacts);
+      setRunView({ ...details, result: details.result ?? resumed.result });
     } catch (err) {
       setError(errorMessage(err));
     } finally {

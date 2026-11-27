@@ -1,5 +1,6 @@
 """Run 身份、旧控制协议兼容与恢复保护的入口回归。"""
 
+import asyncio
 import json
 from concurrent.futures import ThreadPoolExecutor
 
@@ -11,6 +12,7 @@ from app.agent.context import ANSWER_PREFIX
 from app.agent.tasks import TASK_FEEDBACK_PREFIX
 from app.api.app import create_app
 from app.core.models import (
+    Run,
     RunStatus,
     TaskStatus,
     ToolCall,
@@ -223,3 +225,73 @@ def test_approval_still_precedes_execution_and_is_consumed_once(session):
     assert reply.json()["result"]["status"] == "SUCCESS" and len(executions) == 1
     duplicate = client.post(f"/api/v1/approvals/{approval_id}/approve")
     assert duplicate.status_code == 409 and len(executions) == 1
+
+
+@pytest.mark.parametrize("failure,error,status,task_status,event", [
+    (TimeoutError, "BUDGET_EXCEEDED", RunStatus.BUDGET_EXCEEDED, TaskStatus.BLOCKED, "RunDeadlineExceeded"),
+    (asyncio.CancelledError, "CANCELLED", RunStatus.CANCELLED, TaskStatus.CANCELLED, "RunCancelled"),
+    (ValueError, "RUNTIME_ERROR", RunStatus.FAILED, TaskStatus.FAILED, "RunFailed"),
+])
+def test_execution_failure_stops_children_and_saves_consistent_state(session, monkeypatch, failure, error, status, task_status, event):
+    app, client, executions = session
+
+    async def failed_loop(request, *, prepared, **options):
+        app.store.save_run(Run(
+            id="pending-child", parent_run_id=prepared.run.id, task_id=prepared.run.task_id,
+            conversation_id=request.conversation_id, agent_id="subagent:pending",
+        ))
+        raise failure()
+
+    monkeypatch.setattr(app.agent_loop, "run", failed_loop)
+    response = client.post("/api/v1/messages", json={"message": "Execute the request."})
+    assert response.is_success, response.text
+    data = response.json()
+    run = app.store.get_run(data["run"]["id"])
+    assert data["result"]["error"] == error and run.status is status
+    assert app.store.get_run("pending-child").status is RunStatus.CANCELLED
+    assert app.store.get_task(run.task_id).status is task_status
+    assert run.metadata["result"]["error"] == error and run.finished_at is not None
+    assert "execution_deadline_at" not in run.metadata
+    assert run.metadata["execution_elapsed_seconds"] >= 0
+    assert len([item for item in app.store.list_events(run.id) if item.event_type == event]) == 1
+    assert not executions
+
+
+def test_cancel_waiting_run_uses_same_run_and_finishes_archive(session):
+    app, client, executions = session
+    app.model_adapter = Sequence(call("agent.ask_user", "question", question="Which input?"))
+    first = client.post("/api/v1/messages", json={"message": "Analyze my data."}).json()
+    run_id = first["run"]["id"]
+    response = client.post(f"/api/v1/runs/{run_id}/cancel")
+    assert response.is_success, response.text
+    run = app.store.get_run(run_id)
+    assert run.status is RunStatus.CANCELLED
+    assert app.store.get_task(run.task_id).status is TaskStatus.CANCELLED
+    assert run.metadata["result"]["error"] == "CANCELLED"
+    assert len(app.model_adapter.requests) == 1 and not executions
+    assert client.post(f"/api/v1/runs/{run_id}/cancel").status_code == 409
+
+
+def test_delegated_execution_preserves_child_checkpoint_and_parent_archive(session):
+    app, client, executions = session
+    app.model_adapter = Sequence(
+        call("agent.delegate", "delegate", subtasks=[{
+            "id": "inspect", "goal": "Inspect the GIS data.", "allowed_tools": ["gis.probe"],
+        }]),
+        call("gis.probe", "child-probe"),
+        ModelResponse(content=ANSWER_PREFIX + "Inspection completed."),
+        ModelResponse(content=ANSWER_PREFIX + "Delegated inspection completed."),
+    )
+    response = client.post("/api/v1/messages", json={"message": "Delegate a GIS inspection and report its result."})
+    assert response.is_success, response.text
+    data = response.json()
+    assert data["result"]["status"] == "SUCCESS"
+    parent = app.store.get_run(data["run"]["id"])
+    children = app.store.list_child_runs(parent.id)
+    assert len(children) == 1 and len(executions) == 1
+    child = children[0]
+    assert parent.status is child.status is RunStatus.COMPLETED
+    assert child.task_id == parent.task_id
+    assert app.store.get_task(parent.task_id).status is TaskStatus.SUCCEEDED
+    assert app.store.latest_checkpoint(child.id) is not None
+    assert app.store.latest_checkpoint(parent.id) is not None

@@ -316,17 +316,18 @@ class AgentLoop:
                             str(saved_recovery.get("operation_id", "")).startswith("model:")))
         empty_response_retries = resume_from.state.get("empty_response_retries", 0) if resume_from else 0
 
+        current = run
+
+        def save_checkpoint(phase: str, **state) -> None:
+            """每个阶段读取当前循环状态，集中保存发现目录和工具协议。"""
+            self._save_checkpoint(
+                request, current, messages, cursor_id, phase, activated_names, pending_approvals,
+                discovered_names=discovered_names, used_names=used_names, **state,
+            )
+
         if pending_approvals:
             if isinstance(continuation, dict) and continuation.get("type") == "user_input":
-                self._save_checkpoint(
-                    request,
-                    run,
-                    messages,
-                    cursor_id,
-                    "waiting_approval",
-                    activated_names,
-                    pending_approvals,
-                )
+                save_checkpoint("waiting_approval")
                 first = pending_approvals[0]
                 return await self._finish(
                     run,
@@ -412,10 +413,10 @@ class AgentLoop:
                         if not pending_compaction:
                             # 摘要 await 前保存意图；只有尚未完成单批的事件可以断点续做。
                             context_compaction.update(last_attempt_fingerprint=fingerprint, tool_batch_applied=False)
-                            self._save_checkpoint(
-                                request, current, messages, cursor_id, "context_compacting", activated_names,
-                                pending_approvals, discovered_names=discovered_names, used_names=used_names,
-                                compacted_ids=compacted_ids, summarized_ids=summarized_ids,
+                            save_checkpoint(
+                                "context_compacting",
+                                compacted_ids=compacted_ids,
+                                summarized_ids=summarized_ids,
                                 context_compaction=context_compaction,
                             )
                         start_message_id = current.metadata.get("original_request_message_id")
@@ -474,10 +475,10 @@ class AgentLoop:
                         )
                         context_compaction["tool_batch_applied"] = True
                     if history_changed or compacted_ids != previous_compacted_ids or summarized_ids != previous_summarized_ids or context_compaction:
-                        self._save_checkpoint(
-                            request, current, messages, cursor_id, "context_compacted", activated_names,
-                            pending_approvals, discovered_names=discovered_names, used_names=used_names,
-                            compacted_ids=compacted_ids, summarized_ids=summarized_ids,
+                        save_checkpoint(
+                            "context_compacted",
+                            compacted_ids=compacted_ids,
+                            summarized_ids=summarized_ids,
                             context_compaction=context_compaction,
                         )
                     local_input_tokens = model_input_tokens(model_messages, model_tools, model.count_tokens)
@@ -506,8 +507,7 @@ class AgentLoop:
                     )
                     await self.trace.emit(current.id, EventType.MODEL_RESPONSE_STARTED, "正在思考",
                                           agent_id=current.agent_id, payload={"turn": current.turn_count})
-                    self._save_checkpoint(request, current, messages, cursor_id, "model_pending", activated_names,
-                                          pending_approvals, discovered_names=discovered_names, used_names=used_names)
+                    save_checkpoint("model_pending")
                     response, streamed_answer = await self._request_model(
                         current, model, model_request, local_input_tokens, on_model_delta,
                         can_stream_answer=not self._requires_completion_review(current),
@@ -515,10 +515,7 @@ class AgentLoop:
                     if fresh_reads := unread_tool_result_ids(messages, consumed_read_ids):
                         consumed_read_ids.update(fresh_reads)
                         context_compaction["consumed_read_ids"] = sorted(consumed_read_ids)
-                        self._save_checkpoint(
-                            request, current, messages, cursor_id, "model_response", activated_names,
-                            pending_approvals, context_compaction=context_compaction,
-                        )
+                        save_checkpoint("model_response", context_compaction=context_compaction)
                     resume_model = False
             except Exception:
                 return await self._finish(
@@ -557,11 +554,7 @@ class AgentLoop:
                     messages[:] = [item for item in messages if not str(item.get("content", "")).startswith(RETIRED_TASK_CONTROL_PREFIX)]
                     messages.append({"role": "system", "content": RETIRED_TASK_CONTROL_PREFIX +
                                      "根据当前用户请求直接调用工具、读取技能或给出最终答复。"})
-                    self._save_checkpoint(
-                        request, current, messages, cursor_id, "model_response_empty", activated_names,
-                        pending_approvals, discovered_names=discovered_names, used_names=used_names,
-                        empty_response_retries=empty_response_retries,
-                    )
+                    save_checkpoint("model_response_empty", empty_response_retries=empty_response_retries)
                     if empty_response_retries > self.settings.max_empty_response_retries:
                         return await self._finish(current, request=request, result=AgentResult(
                             agent_id=current.agent_id, status=AgentResultStatus.FAILED,
@@ -593,10 +586,7 @@ class AgentLoop:
                         payload = {"name": skill_request.name, "path": skill_request.path, "error": str(exc)}
                         status = "FAILED"
                     add_skill_content(messages, payload)
-                    self._save_checkpoint(
-                        request, current, messages, cursor_id, "skill_read", activated_names,
-                        pending_approvals, discovered_names=discovered_names, used_names=used_names,
-                    )
+                    save_checkpoint("skill_read")
                     await self.trace.emit(
                         current.id, EventType.SKILL_READ,
                         "技能读取完成" if status == "SUCCESS" else "技能读取失败，原因已返回模型",
@@ -658,10 +648,12 @@ class AgentLoop:
                         pending[index] = (provider_call_id, name, arguments, decode_error, persisted_id, True)
 
                     # 模型已提出的原子调用先保存；恢复用原 ID 读取结果，禁止重新询问模型制造新副作用。
-                    self._save_checkpoint(request, current, messages, cursor_id, "tool_pending", activated_names,
-                                          pending_approvals, pending_tool_calls=pending[index:],
-                                          batch_activated_names=permitted_this_batch, batch_next_activations=next_activations,
-                                          discovered_names=discovered_names, used_names=used_names)
+                    save_checkpoint(
+                        "tool_pending",
+                        pending_tool_calls=pending[index:],
+                        batch_activated_names=permitted_this_batch,
+                        batch_next_activations=next_activations,
+                    )
 
                     if not within_budget:
                         pass
@@ -695,7 +687,6 @@ class AgentLoop:
                         elif self.delegation is None:
                             result = _failed_result(persisted_id, "DELEGATION_UNAVAILABLE", "委派调度器未配置。")
                         else:
-                            current = self._ensure_task(current, request)
                             result = await self.delegation.execute(arguments, request=request, parent=current,
                                                                    call_id=persisted_id, continuation=continuation)
                             if result.error and result.error.code in {"WAITING_USER", "APPROVAL_REQUIRED"}:
@@ -714,7 +705,6 @@ class AgentLoop:
                             ask_question = str(arguments["question"]).strip()
                             result = ToolResult(call_id=persisted_id, status=ToolStatus.BLOCKED, output={"waiting_for_user": True, "question": ask_question})
                     elif name == "tool.search":
-                        current = self._ensure_task(current, request)
                         await self.trace.emit(
                             current.id,
                             EventType.TOOL_STARTED,
@@ -847,7 +837,6 @@ class AgentLoop:
                             agent_id=current.agent_id,
                         )
                     else:
-                        current = self._ensure_task(current, request)
                         try:
                             registered = self.registry.get(name)
                         except KeyError:
@@ -905,27 +894,21 @@ class AgentLoop:
                             self.store.save_tool_call(ToolCall(id=persisted_id, name=name, arguments=arguments, run_id=current.id), result)
                     _replace_tool_observation(messages, provider_call_id, _tool_observation(result))
                     remaining = pending[index:] if delegate_wait else pending[index + 1:]
-                    self._save_checkpoint(request, current, messages, cursor_id, "tool_observation", activated_names,
-                                          pending_approvals, pending_tool_calls=remaining,
-                                          batch_activated_names=permitted_this_batch, batch_next_activations=next_activations,
-                                          discovered_names=discovered_names, used_names=used_names)
+                    save_checkpoint(
+                        "tool_observation",
+                        pending_tool_calls=remaining,
+                        batch_activated_names=permitted_this_batch,
+                        batch_next_activations=next_activations,
+                    )
                     if result.error and result.error.code == "SIDE_EFFECT_UNCERTAIN":
                         execution_uncertain = True
                         break
                 if not remaining:
                     # 新检索候选先获得一次完整 Schema 选择机会；批次结束后仅续留已调用工具。
                     _, _, activated_names = self._tool_context(runtime_context, discovered_names, used_names | (next_activations or set()), count_tokens=model.count_tokens)
-                self._save_checkpoint(
-                    request,
-                    current,
-                    messages,
-                    cursor_id,
+                save_checkpoint(
                     "tool_observation",
-                    activated_names,
-                    pending_approvals,
                     pending_tool_calls=remaining,
-                    discovered_names=discovered_names,
-                    used_names=used_names,
                     batch_activated_names=permitted_this_batch if remaining else None,
                     batch_next_activations=next_activations if remaining else None,
                 )
@@ -967,11 +950,7 @@ class AgentLoop:
 
             if not response.content.strip():
                 empty_response_retries += 1
-                self._save_checkpoint(
-                    request, current, messages, cursor_id, "model_response_empty", activated_names,
-                    pending_approvals, discovered_names=discovered_names, used_names=used_names,
-                    empty_response_retries=empty_response_retries,
-                )
+                save_checkpoint("model_response_empty", empty_response_retries=empty_response_retries)
                 await self.trace.emit(
                     current.id, EventType.DECISION_MADE, "正在生成回复",
                     agent_id=current.agent_id,
@@ -989,10 +968,7 @@ class AgentLoop:
             if self._requires_completion_review(current):
                 if not restoring_answer:
                     messages.append({"role": "assistant", "content": answer})
-                self._save_checkpoint(
-                    request, current, messages, cursor_id, "completion_review", activated_names,
-                    pending_approvals, discovered_names=discovered_names, used_names=used_names, pending_answer=answer,
-                )
+                save_checkpoint("completion_review", pending_answer=answer)
                 try:
                     review = await self._review_answer(request, current, model, model_messages, answer, on_model_delta)
                 except CompletionReviewError as exc:
@@ -1008,10 +984,7 @@ class AgentLoop:
                     messages.append(review_feedback_message({
                         "error": exc.code, "detail": str(exc),
                     }))
-                    self._save_checkpoint(
-                        request, current, messages, cursor_id, "completion_review_invalid", activated_names,
-                        pending_approvals, discovered_names=discovered_names, used_names=used_names,
-                    )
+                    save_checkpoint("completion_review_invalid")
                     continue
                 except Exception as exc:
                     current = self.store.get_run(current.id) or current
@@ -1033,10 +1006,7 @@ class AgentLoop:
                 )]
                 if review.decision != "accept":
                     messages.append(review_feedback_message(review.model_dump(mode="json")))
-                self._save_checkpoint(
-                    request, current, messages, cursor_id, "completion_reviewed", activated_names,
-                    pending_approvals, discovered_names=discovered_names, used_names=used_names,
-                )
+                save_checkpoint("completion_reviewed")
                 await self.trace.emit(
                     current.id, EventType.DECISION_MADE if review.decision == "accept" else EventType.VERIFICATION_FAILED,
                     "完整性核对通过" if review.decision == "accept" else "发现未完成事项，继续补充" if review.decision == "continue" else review.feedback,
@@ -1680,8 +1650,6 @@ class AgentLoop:
         if current.status is RunStatus.CANCELLED:
             result = AgentResult(agent_id=current.agent_id, status=AgentResultStatus.CANCELLED,
                                  summary="运行已取消。", error="CANCELLED", trace_id=current.id)
-        elif result.error != "WAITING_USER":
-            current = self._ensure_task(current, request)
         if current.task_id:
             result = result.model_copy(update={"task_id": current.task_id})
         if not current.parent_run_id and result.status is AgentResultStatus.SUCCESS and current.metadata.get("last_delegation_status"):
