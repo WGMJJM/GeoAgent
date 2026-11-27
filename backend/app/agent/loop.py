@@ -70,7 +70,7 @@ from .context import (
 )
 from .delegation import DELEGATE_TOOL
 from .skills import add_skill_content, parse_skill_request, skill_messages
-from .tasks import TASK_FEEDBACK_PREFIX, parse_task_association
+from .tasks import RETIRED_TASK_CONTROL_PREFIX, TASK_FEEDBACK_PREFIX, is_retired_task_control
 
 ASK_USER_TOOL = {
     "type": "function",
@@ -172,7 +172,6 @@ class AgentLoop:
             user_memory=self.user_memory,
             conversation_memory=context_services["conversation_memory"],
             recent_tool_results=settings.conversation_tool_index_limit,
-            task_context_limit=settings.task_context_limit,
             skills=context_services.get("skills"),
         )
         self.model_adapter: ModelAdapter | None = None
@@ -185,7 +184,25 @@ class AgentLoop:
         *,
         metadata: dict[str, object] | None = None,
     ) -> LoopPreparedRequest:
-        """先建立 Run，主模型明确目标归属后再关联 Task，不增加前置 Gate。"""
+        """建立独立 Run，由后端创建归档 Task；执行归属由明确的 Run 入口决定。"""
+
+        if request.related_task_id:
+            if request.task_relation == "continue":
+                raise ValueError("按 Task 续做已停用，请通过原 Run 的补充、恢复或重试入口继续执行。")
+            task = self.store.get_task(request.related_task_id)
+            source = self.store.get_run(task.latest_run_id) if task and task.latest_run_id else None
+            if (task is None or task.conversation_id != request.conversation_id or source is None
+                    or not self.context._run_visible(source.id, request)):
+                raise PermissionError("当前用户无权引用此任务的历史运行")
+            request = request.model_copy(update={
+                "related_task_id": None, "task_relation": None,
+                "referenced_run_ids": list(dict.fromkeys([*request.referenced_run_ids, source.id])),
+            })
+        for source_id in request.referenced_run_ids:
+            source = self.store.get_run(source_id)
+            if (source is None or source.conversation_id != request.conversation_id
+                    or not self.context._run_visible(source_id, request)):
+                raise PermissionError("引用的运行不存在或不属于当前会话")
 
         run = Run(
             conversation_id=request.conversation_id,
@@ -195,6 +212,7 @@ class AgentLoop:
             metadata={
                 "request_id": request.request_id,
                 "original_request": request.user_input,
+                "referenced_run_ids": request.referenced_run_ids,
                 "model_profile": request.model_profile,
                 "reasoning_effort": request.reasoning_effort,
                 "original_request_message_id": self.context.conversation_memory.latest_user_message_id(request.conversation_id, user_id=request.user_id),
@@ -203,6 +221,7 @@ class AgentLoop:
             },
         )
         self.store.save_run(run)
+        run = self.store.ensure_run_task(run.id, user_id=request.user_id)
         return LoopPreparedRequest(request=request, run=run)
 
     def prepare_resume(self, request: AgentRequest, run: Run) -> LoopPreparedRequest:
@@ -225,19 +244,12 @@ class AgentLoop:
     ) -> AgentResult:
         # 调度器已写入本段执行期限；不能用 prepare 时的旧对象覆盖它。
         run = self.store.get_run(prepared.run.id) or prepared.run
-        if not run.parent_run_id and not run.task_id and (request.related_task_id or run.metadata.get("retry_of")):
-            try:
-                run = self.store.associate_task(
-                    run.id, relation=request.task_relation or "continue", task_id=request.related_task_id,
-                    source_run_id=None if request.related_task_id else run.metadata["retry_of"], user_id=request.user_id,
-                )
-            except (KeyError, ValueError, PermissionError) as exc:
-                run = run.model_copy(update={"metadata": {**run.metadata, "task_association_error": str(exc)}})
-                self.store.save_run(run)
-                return await self._finish(run, request=request, result=AgentResult(
-                    agent_id=run.agent_id, status=AgentResultStatus.BLOCKED, summary=str(exc),
-                    error="TASK_ASSOCIATION_BLOCKED", trace_id=run.id,
-                ))
+        # 旧快照中的模型关联失败不再作为执行门槛；真实权限与副作用检查仍在 Run/工具层。
+        if "task_association_error" in run.metadata:
+            run = run.model_copy(update={"metadata": {key: value for key, value in run.metadata.items()
+                                                     if key != "task_association_error"}})
+            self.store.save_run(run)
+        run = self._ensure_task(run, request)
         model = self.model_provider(request.model_profile)
         if model is None:
             return await self._finish(
@@ -537,34 +549,25 @@ class AgentLoop:
                     ))
                 response = response.model_copy(update={"content": response.content.removeprefix(ANSWER_PREFIX)})
 
-            if response is not None and not answer_declared:
-                association = None
-                association_error = None
-                try:
-                    association = parse_task_association(response.content)
-                    if association is not None:
-                        if response.tool_calls:
-                            raise ValueError("任务关联必须独占本轮响应，附带工具不会执行")
-                        current = self.store.associate_task(
-                            current.id, relation=association.relation, task_id=association.task_id,
-                            source_run_id=association.source_run_id, user_id=request.user_id,
-                        )
-                        current = current.model_copy(update={"metadata": {key: value for key, value in current.metadata.items() if key != "task_association_error"}})
-                        self.store.save_run(current)
-                        self.context.refresh_state(messages, request, current)
-                except (KeyError, ValueError, PermissionError) as exc:
-                    association_error = str(exc)
-                    current = current.model_copy(update={"metadata": {**current.metadata, "task_association_error": association_error}})
-                    self.store.save_run(current)
-                if association is not None or association_error is not None:
-                    messages[:] = [item for item in messages if not str(item.get("content", "")).startswith(TASK_FEEDBACK_PREFIX)]
-                    messages.append({"role": "system", "content": TASK_FEEDBACK_PREFIX + json.dumps(
-                        {"error": association_error, "task_id": current.task_id,
-                         "instruction": "根据更新后的状态继续；关联被拒绝时先澄清或解释，不新建任务绕过限制。"}, ensure_ascii=False)})
-                    self._save_checkpoint(request, current, messages, cursor_id, "task_associated", activated_names,
-                                          pending_approvals, discovered_names=discovered_names, used_names=used_names)
-                    await self.trace.emit(current.id, EventType.DECISION_MADE, "已更新任务关联" if association_error is None else "任务关联需要澄清",
-                                          agent_id=current.agent_id, payload={"scope": "task_association", "task_id": current.task_id, "error": association_error})
+            if response is not None and not answer_declared and is_retired_task_control(response.content):
+                if response.tool_calls:
+                    response = response.model_copy(update={"content": ""})
+                else:
+                    empty_response_retries += 1
+                    messages[:] = [item for item in messages if not str(item.get("content", "")).startswith(RETIRED_TASK_CONTROL_PREFIX)]
+                    messages.append({"role": "system", "content": RETIRED_TASK_CONTROL_PREFIX +
+                                     "根据当前用户请求直接调用工具、读取技能或给出最终答复。"})
+                    self._save_checkpoint(
+                        request, current, messages, cursor_id, "model_response_empty", activated_names,
+                        pending_approvals, discovered_names=discovered_names, used_names=used_names,
+                        empty_response_retries=empty_response_retries,
+                    )
+                    if empty_response_retries > self.settings.max_empty_response_retries:
+                        return await self._finish(current, request=request, result=AgentResult(
+                            agent_id=current.agent_id, status=AgentResultStatus.FAILED,
+                            summary="模型持续返回已停用的控制格式，请重试。",
+                            error="MODEL_PROTOCOL_ERROR", trace_id=current.id,
+                        ))
                     continue
 
             if response is not None and not answer_declared and self.context.skills is not None and self.context.skills.entries:
@@ -662,8 +665,6 @@ class AgentLoop:
 
                     if not within_budget:
                         pass
-                    elif current.metadata.get("task_association_error") and name not in {"agent.ask_user", "memory.remember", "conversation.search_history", "conversation.read_tool_result"}:
-                        result = _blocked_result(persisted_id, "TASK_ASSOCIATION_BLOCKED", "任务关联尚未解决，请先澄清，不能执行新操作。")
                     elif mixed_delegation:
                         result = _failed_result(persisted_id, "DELEGATION_MIXED_BATCH", "agent.delegate 必须独占一个模型工具批次。")
                     elif decode_error:
@@ -1563,7 +1564,7 @@ class AgentLoop:
         built.extend(skill_messages(state.get("skill_messages", [])))
         for feedback in state.get("protocol_feedback", []):
             content = feedback["content"]
-            if content.startswith(LEGACY_REPLY_FEEDBACK_PREFIX):
+            if content.startswith((LEGACY_REPLY_FEEDBACK_PREFIX, TASK_FEEDBACK_PREFIX)):
                 continue
             if content.startswith(FEEDBACK_PREFIX):
                 feedback = review_feedback_message(json.loads(content.split("\n", 1)[1]))
@@ -1592,7 +1593,7 @@ class AgentLoop:
         prefix = self.context.build(request, run=run, protocol_messages=history, append_request=False, count_tokens=count_tokens)
         protocol = [item for item in messages if item.get("role") in {"user", "assistant", "tool"}]
         feedback = [item for item in messages if item.get("role") == "system"
-                    and str(item.get("content", "")).startswith((FEEDBACK_PREFIX, TASK_FEEDBACK_PREFIX))]
+                    and str(item.get("content", "")).startswith((FEEDBACK_PREFIX, RETIRED_TASK_CONTROL_PREFIX))]
         return prefix + protocol[history_count:] + skill_messages(messages) + feedback, len(history)
 
     def _save_checkpoint(
@@ -1639,7 +1640,7 @@ class AgentLoop:
                     "protocol_messages": protocol_messages,
                     "skill_messages": skill_messages(messages),
                     "protocol_feedback": [item for item in messages if item.get("role") == "system"
-                                          and str(item.get("content", "")).startswith((FEEDBACK_PREFIX, TASK_FEEDBACK_PREFIX))],
+                                          and str(item.get("content", "")).startswith((FEEDBACK_PREFIX, RETIRED_TASK_CONTROL_PREFIX))],
                     "empty_response_retries": empty_response_retries if empty_response_retries is not None else (previous.state.get("empty_response_retries", 0) if previous else 0),
                     "message_cursor_id": cursor_id,
                     "activated_tool_names": sorted(activated_names),
@@ -1670,9 +1671,9 @@ class AgentLoop:
 
     def _ensure_task(self, run: Run, request: AgentRequest) -> Run:
         current = self.store.get_run(run.id) or run
-        if current.task_id or current.parent_run_id or current.metadata.get("task_association_error") or current.status is RunStatus.CANCELLED:
+        if current.task_id or current.parent_run_id or current.status is RunStatus.CANCELLED:
             return current
-        return self.store.associate_task(current.id, user_id=request.user_id)
+        return self.store.ensure_run_task(current.id, user_id=request.user_id)
 
     async def _finish(self, run: Run, result: AgentResult, *, request: AgentRequest) -> AgentResult:
         current = self.store.get_run(run.id) or run

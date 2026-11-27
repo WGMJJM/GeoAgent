@@ -15,7 +15,6 @@ ENV_FILE = PROJECT_ROOT / "backend" / ".env"
 DEFAULT_CONTEXT_COMPACTION_TRIGGER_RATIO = 0.8
 DEFAULT_SUMMARY_RECENT_TOKENS = 6400
 DEFAULT_CONVERSATION_TOOL_INDEX_LIMIT = 8
-DEFAULT_TASK_CONTEXT_LIMIT = 8
 
 
 class Settings(BaseSettings):
@@ -57,7 +56,6 @@ class Settings(BaseSettings):
     summary_recent_tokens: int = Field(default=DEFAULT_SUMMARY_RECENT_TOKENS, ge=1)
     tool_result_preview_tokens: int = Field(default=12800, ge=1)
     conversation_tool_index_limit: int = Field(default=DEFAULT_CONVERSATION_TOOL_INDEX_LIMIT, ge=1)
-    task_context_limit: int = Field(default=DEFAULT_TASK_CONTEXT_LIMIT, ge=1)
     tool_context_tokens: int = Field(default=25600, ge=1)
     tool_context_max_cards: int = Field(default=8, ge=1)
     tool_search_regex_results: int = Field(default=2, ge=1)

@@ -557,8 +557,8 @@ def _earliest_protected_run_start(
         run for run in runs
         if run.parent_run_id is None and run.status in _PROTECTED_RUN_STATUSES
     ]
-    active_tasks = {run.task_id for run in protected if run.task_id is not None}
-    protected.extend(run for run in runs if run.parent_run_id is None and run.task_id in active_tasks and run not in protected)
+    referenced_runs = {identifier for run in protected for identifier in run.metadata.get("referenced_run_ids", [])}
+    protected.extend(run for run in runs if run.parent_run_id is None and run.id in referenced_runs and run not in protected)
     if not protected:
         return len(messages)
     starts: list[int] = []

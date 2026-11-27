@@ -27,10 +27,8 @@ from app.core.models import (
     Dataset,
     Message,
     Run,
-    RunStatus,
     SubTask,
     Task,
-    TaskStatus,
     TokenUsage,
     ToolCall,
     ToolExecutionStatus,
@@ -1079,9 +1077,8 @@ class StateStore:
             if task is not None:
                 existing = db.execute("SELECT payload_json FROM tasks WHERE id=?", (task.id,)).fetchone()
                 latest_run_id = self._model(Task, existing[0]).latest_run_id if existing else task.latest_run_id
-                if latest_run_id is not None and latest_run_id != run.id:
-                    raise ValueError("该任务已有新的主运行，不能恢复或用旧运行覆盖任务状态")
-                self._save_task(db, task)
+                if latest_run_id in {None, run.id}:
+                    self._save_task(db, task)
             if checkpoint is not None:
                 if checkpoint.run_id != run.id:
                     raise ValueError("Checkpoint 必须属于当前 Run")
@@ -1110,103 +1107,29 @@ class StateStore:
             ).fetchone()
         return self._model(Run, row[0]) if row else None
 
-    def associate_task(
-        self, run_id: str, *, relation: str = "new", task_id: str | None = None,
-        source_run_id: str | None = None, user_id: str | None = None,
-    ) -> Run:
-        """原子确定主 Run 的任务归属；关联不是恢复或执行授权。"""
+    def ensure_run_task(self, run_id: str, *, user_id: str | None = None) -> Run:
+        """为主 Run 原子创建归档记录；重复调用沿用原记录，禁止模型选择旧任务。"""
         from app.run.lifecycle import task_status_for_run
-        from app.run.predicates import is_cancellable_run
 
-        if relation not in {"new", "continue", "reference"}:
-            raise ValueError("无效的任务关联类型")
-        if relation == "new" and (task_id or source_run_id):
-            raise ValueError("新任务不接受旧任务标识")
-        if relation != "new" and bool(task_id) == bool(source_run_id):
-            raise ValueError("关联旧任务必须提供 task_id 或 source_run_id 中的一个")
         with self.transaction() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT payload_json FROM runs WHERE id=?", (run_id,)).fetchone()
             if row is None:
                 raise KeyError(run_id)
             current = self._model(Run, row[0])
-            if current.parent_run_id:
-                raise ValueError("子运行不能改变主任务归属")
             if user_id is not None and db.execute(
                 "SELECT 1 FROM conversations WHERE id=? AND user_id=?", (current.conversation_id, user_id)
             ).fetchone() is None:
-                raise PermissionError("当前用户无权关联此运行")
-            if current.task_id:
-                same_target = (task_id == current.task_id if relation == "continue"
-                               else task_id == current.metadata.get("related_task_id"))
-                same_source = source_run_id and source_run_id == current.metadata.get("task_source_run_id")
-                if current.metadata.get("task_relation") == relation and (relation == "new" or same_target or same_source):
-                    return current
-                raise ValueError("本次运行已确定任务归属，不能中途切换任务")
-            if current.status in {RunStatus.COMPLETED, RunStatus.PARTIAL_COMPLETED, RunStatus.CANCELLED}:
-                raise ValueError("已结束的运行不能再关联任务")
-            source = None
-            target = None
-            if source_run_id:
-                row = db.execute("SELECT payload_json FROM runs WHERE id=?", (source_run_id,)).fetchone()
-                source = self._model(Run, row[0]) if row else None
-                if source is None or source.id == current.id or source.parent_run_id or source.conversation_id != current.conversation_id:
-                    raise ValueError("来源运行不存在或不属于当前会话的历史主运行")
-                task_id = source.task_id
-                if not task_id:
-                    goal = source.metadata.get("original_request")
-                    if not goal:
-                        snapshot = db.execute("SELECT payload_json FROM checkpoints WHERE run_id=?", (source.id,)).fetchone()
-                        saved_request = self._decode_checkpoint(snapshot[0]).state.get("request", {}) if snapshot else {}
-                        if saved_request.get("conversation_id") == source.conversation_id:
-                            goal = saved_request.get("user_input")
-                    if not isinstance(goal, str) or not goal.strip():
-                        raise ValueError("来源运行没有可确认的原目标，请明确新任务目标")
-                    target = Task(
-                        goal=goal, conversation_id=source.conversation_id,
-                        status=task_status_for_run(source), status_reason=source.error,
-                        source_message_id=source.metadata.get("original_request_message_id"),
-                        latest_run_id=source.id,
-                        result=(source.metadata.get("result") or {}).get("summary"),
-                        progress_run_id=source.id if source.metadata.get("completion_review") else None,
-                    )
-                    source = source.model_copy(update={"task_id": target.id})
-                    self._save_task(db, target)
-                    self._save_run(db, source)
-            if task_id:
-                row = db.execute("SELECT payload_json FROM tasks WHERE id=?", (task_id,)).fetchone()
-                target = self._model(Task, row[0]) if row else None
-            if relation != "new" and (target is None or target.conversation_id != current.conversation_id):
-                raise ValueError("任务不存在或不属于当前会话")
-            metadata = {**current.metadata, "task_relation": relation}
-            if source is not None:
-                metadata["task_source_run_id"] = source.id
-            if relation == "continue":
-                if target.status in {TaskStatus.SUCCEEDED, TaskStatus.CANCELLED}:
-                    raise ValueError("已完成或已取消任务不能隐式重开；请新建任务或只引用旧结果")
-                rows = db.execute("SELECT payload_json FROM runs WHERE task_id=?", (target.id,)).fetchall()
-                related = [self._model(Run, row[0]) for row in rows]
-                if any(item.status is RunStatus.CREATED or is_cancellable_run(item) for item in related):
-                    raise ValueError("该任务仍在执行或等待输入，请使用原运行的补充或恢复入口")
-                uncertain = db.execute(
-                    "SELECT 1 FROM tool_calls t JOIN runs r ON r.id=t.run_id WHERE r.task_id=? AND t.status=? LIMIT 1",
-                    (target.id, ToolExecutionStatus.RUNNING.value),
-                ).fetchone()
-                if uncertain or any(item.error == "SIDE_EFFECT_UNCERTAIN" for item in related):
-                    raise ValueError("原任务存在未确认的执行结果，不能通过新运行重复操作")
-                metadata["automatic_retries"] = max((item.metadata.get("automatic_retries", 0) for item in related), default=0)
-                task = target.model_copy(update={"status": TaskStatus.RUNNING, "status_reason": None,
-                                                 "latest_run_id": current.id, "updated_at": utc_now()})
-            else:
-                if target is not None:
-                    metadata["related_task_id"] = target.id
-                task = Task(
-                    goal=str(current.metadata.get("original_request") or ""),
-                    conversation_id=current.conversation_id, status=TaskStatus.RUNNING,
-                    source_message_id=current.metadata.get("original_request_message_id"),
-                    latest_run_id=current.id,
-                )
-            updated = current.model_copy(update={"task_id": task.id, "metadata": metadata})
+                raise PermissionError("当前用户无权访问此运行")
+            if current.parent_run_id or current.task_id:
+                return current
+            task = Task(
+                goal=str(current.metadata.get("original_request") or ""),
+                conversation_id=current.conversation_id, status=task_status_for_run(current),
+                source_message_id=current.metadata.get("original_request_message_id"),
+                latest_run_id=current.id,
+            )
+            updated = current.model_copy(update={"task_id": task.id})
             self._save_task(db, task)
             self._save_run(db, updated)
             return updated

@@ -130,10 +130,8 @@ class CompletionReviewer:
                 existing["message_id"] = message.id
             else:
                 context.append({"id": message.id, "message_id": message.id, "role": message.role, "content": message.content})
-        task = self.store.get_task(run.task_id) if run.task_id and not run.parent_run_id else None
-        continuing = run.metadata.get("task_relation") == "continue" and task is not None and task.conversation_id == request.conversation_id
         payload = {
-            "original_request": task.goal if continuing else run.metadata.get("original_request", request.user_input),
+            "original_request": run.metadata.get("original_request", request.user_input),
             "current_request": request.user_input,
             "candidate_answer": answer,
             "context": context,

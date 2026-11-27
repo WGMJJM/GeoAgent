@@ -93,20 +93,12 @@ def persist_result(
     resolved_task_status = task_status or task_status_for_result(result.status, result.error)
     reason = result.error
     if task is not None and task_status is None:
-        previous = store.get_run(task.progress_run_id) if task.progress_run_id else None
         review = run.metadata.get("completion_review")
-        prior_review = previous.metadata.get("completion_review") if previous else None
         current_delivery = any(item["status"] == "satisfied" and item.get("evidence_refs") for item in (review or {}).get("items", []))
-        has_delivery = current_delivery or any(item["status"] == "satisfied" and item.get("evidence_refs") for item in (prior_review or {}).get("items", []))
         if result.error in {"SIDE_EFFECT_UNCERTAIN", "COMPLETION_REVIEW_UNAVAILABLE"}:
             resolved_task_status = TaskStatus.BLOCKED
-        elif result.status is AgentResultStatus.FAILED and has_delivery:
+        elif result.status is AgentResultStatus.FAILED and current_delivery:
             resolved_task_status = TaskStatus.PARTIAL
-        elif (result.status is AgentResultStatus.SUCCESS and run.metadata.get("task_relation") == "continue" and review is None
-              and (prior_review is not None or any(item.tool_call_count for item in store.list_runs_for_task(task.id)))):
-            # 纯回答仍免审核；有执行交付历史时，不能用一次纯答复抹掉尚未核验的交付要求。
-            resolved_task_status = TaskStatus.PARTIAL if has_delivery else TaskStatus.BLOCKED
-            reason = "COMPLETION_UNVERIFIED"
         if review and (current_delivery or review["decision"] == "accept"):
             task = task.model_copy(update={"progress_run_id": run.id})
     return transition(
