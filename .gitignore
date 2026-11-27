@@ -40,7 +40,7 @@ docs/
 # The project design README stays local until the project is complete.
 README.md
 
-# Tests and evaluations stay local, including their dedicated configuration.
+# Keep local and archived evaluations out of the repository.
 test/
 tests/
 evaluation/
@@ -50,14 +50,16 @@ evaluations/
 test_*.py
 *_test.py
 /frontend/test-environment.mjs
-/frontend/vitest.config.*
 coverage/
 htmlcov/
 .coverage
 .coverage.*
 
-# Share the context compaction regression suite across development machines.
+# Share the maintained regression and acceptance suites.
 !/backend/tests/
 /backend/tests/*
 !/backend/tests/test_context_compaction.py
 !/backend/tests/test_user_memory.py
+!/backend/tests/test_gis_acceptance.py
+!/frontend/src/*.test.ts
+!/frontend/src/*.test.tsx

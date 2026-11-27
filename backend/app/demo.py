@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import geopandas as gpd
 import numpy as np
 import rasterio
@@ -9,8 +11,8 @@ from rasterio.transform import from_origin
 from shapely.geometry import LineString, Point
 
 
-def seed_demo(application) -> dict[str, str]:
-    root = application.workspace.input_dir
+def write_demo_data(root: Path) -> dict[str, Path]:
+    root.mkdir(parents=True, exist_ok=True)
     roads_path = root / "roads.geojson"
     population_path = root / "population.geojson"
     dem_path = root / "dem.tif"
@@ -22,8 +24,12 @@ def seed_demo(application) -> dict[str, str]:
     transform = from_origin(113.98, 22.62, 0.002, 0.002)
     with rasterio.open(dem_path, "w", driver="GTiff", height=data.shape[0], width=data.shape[1], count=1, dtype="float32", crs="EPSG:4326", transform=transform, nodata=-9999.0) as destination:
         destination.write(data, 1)
-    result = {}
-    for name, path in (("roads", roads_path), ("population", population_path), ("dem", dem_path)):
-        result[name] = application.register_dataset(path, name=name).id
-    return result
+    return {"roads": roads_path, "population": population_path, "dem": dem_path}
+
+
+def seed_demo(application) -> dict[str, str]:
+    return {
+        name: application.register_dataset(path, name=name).id
+        for name, path in write_demo_data(application.workspace.input_dir).items()
+    }
 

@@ -38,9 +38,13 @@ dev = [
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
-testpaths = ["tests"]
+# Older local benchmarks and contract tests live alongside the maintained suite.
+testpaths = [
+    "tests/test_context_compaction.py",
+    "tests/test_user_memory.py",
+    "tests/test_gis_acceptance.py",
+]
 addopts = "--import-mode=importlib"
-cache_dir = "../../Temp_Test/GeoAgent/pytest-cache"
 
 [tool.ruff]
 target-version = "py312"
