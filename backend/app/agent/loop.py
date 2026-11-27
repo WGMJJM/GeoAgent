@@ -480,6 +480,12 @@ class AgentLoop:
                                 trace_id=current.id,
                             ),
                         )
+                    if self.settings.task_anchor_enabled:
+                        anchored = self.context.with_task_anchor(model_messages, request, current, count_tokens=model.count_tokens)
+                        if anchored is not model_messages:
+                            anchored_tokens = model_input_tokens(anchored, model_tools, model.count_tokens)
+                            if anchored_tokens <= input_budget:
+                                model_messages, local_input_tokens = anchored, anchored_tokens
                     model_request = ModelRequest(
                         messages=model_messages,
                         tools=model_tools,

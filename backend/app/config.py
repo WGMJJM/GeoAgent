@@ -49,6 +49,7 @@ class Settings(BaseSettings):
     completion_review_max_evidence_rounds: int = Field(default=1, ge=0)
     tokenizer_file: Path = DEFAULT_TOKENIZER_FILE
     model_input_tokens: int = Field(default=256000, ge=1)
+    task_anchor_enabled: bool = True
     context_compaction_trigger_ratio: float = Field(default=DEFAULT_CONTEXT_COMPACTION_TRIGGER_RATIO, gt=0, le=1)
     context_compaction_target_ratio: float = Field(default=0.20, gt=0, le=0.20)
     tool_compaction_batch_ratio: float = Field(default=0.20, gt=0, le=0.20)

@@ -1587,6 +1587,7 @@ class StateStore:
         user_id: str | None = None,
         exclude_run_id: str | None = None,
         task_id: str | None = None,
+        run_id: str | None = None,
     ) -> list[tuple[ToolCall, ToolResult]]:
         query = (
             "SELECT tc.id,tc.run_id,tc.name,tc.arguments_json,tc.result_json,tc.attempt "
@@ -1601,6 +1602,9 @@ class StateStore:
         if exclude_run_id is not None:
             query += " AND tc.run_id<>?"
             args += (exclude_run_id,)
+        if run_id is not None:
+            query += " AND tc.run_id=?"
+            args += (run_id,)
         if task_id is not None:
             query += " AND r.task_id=?"
             args += (task_id,)

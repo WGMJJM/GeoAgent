@@ -15,7 +15,7 @@ import numpy as np
 from shapely.geometry import box
 from starlette.testclient import TestClient
 
-from app.agent.context import ANSWER_PREFIX
+from app.agent.context import ANSWER_PREFIX, TASK_ANCHOR_FIELD
 from app.api.app import create_app
 from app.application import Application
 from app.config import Settings
@@ -62,6 +62,15 @@ def _successful(result: dict) -> dict:
     return result
 
 
+def _verify_task_anchor(request: ModelRequest, result: dict, tool_name: str) -> None:
+    tail = request.messages[-1]
+    _check(tail["role"] == "tool", "Task anchor changed the tool message order")
+    anchor = json.loads(tail["content"]).get(TASK_ANCHOR_FIELD, "")
+    _check(f"{tool_name} SUCCESS" in anchor and result["call_id"] in anchor,
+           f"Tail task anchor does not reference the persisted {tool_name} result")
+    _check(all(identifier in anchor for identifier in result["datasets"]), "Task anchor lost the output dataset")
+
+
 class _BufferModel(ModelAdapter):
     supports_tools = True
 
@@ -72,10 +81,12 @@ class _BufferModel(ModelAdapter):
     async def complete(self, request: ModelRequest) -> ModelResponse:
         results = _observations(request)
         if "buffer" in results:
-            _successful(results["buffer"])
+            _verify_task_anchor(request, _successful(results["buffer"]), "vector.buffer")
             return ModelResponse(content=ANSWER_PREFIX + "已生成 500 米道路缓冲区。")
         if "project" in results:
-            projected_id = _successful(results["project"])["datasets"][0]
+            projection = _successful(results["project"])
+            _verify_task_anchor(request, projection, "crs.reproject")
+            projected_id = projection["datasets"][0]
             if self.interrupt:
                 # This worker exits at the next model call, after the real tool result and
                 # checkpoint committed. A clean API shutdown would cancel the Run instead.
@@ -103,7 +114,9 @@ class _ZonalModel(ModelAdapter):
     async def complete(self, request: ModelRequest) -> ModelResponse:
         results = _observations(request)
         if "stats" in results:
-            row = _successful(results["stats"])["output"]["zones"][0]
+            stats = _successful(results["stats"])
+            _verify_task_anchor(request, stats, "analysis.zonal_statistics")
+            row = stats["output"]["zones"][0]
             return ModelResponse(content=ANSWER_PREFIX + f"分区平均高程为 {row['mean']:.4f} 米。")
         if "discover_stats" not in results:
             return _call(request, "tool.search", "discover_stats", query="analysis.zonal_statistics")

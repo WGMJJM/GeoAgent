@@ -22,6 +22,8 @@ from .skills import SkillCatalog
 from .tasks import TASK_PROMPT
 
 ANSWER_PREFIX = "<geoagent_answer>"
+TASK_ANCHOR_FIELD = "_geoagent_task_anchor"
+TASK_ANCHOR_MAX_TOKENS = 300
 
 SYSTEM_PROMPT = f"""你是 GeoAgent，一个通用 GIS 辅助 Agent。根据用户目标和已验证的上下文，自行决定直接回答、调用可用工具或提出澄清问题；不要依赖固定工作流。
 
@@ -332,6 +334,80 @@ class ContextBuilder:
                     "note": "历史完成记录仅用于定位缺口；旧 context 引用不跨轮复用，成果必须重新核验。",
                 }
         return snapshot
+
+    def with_task_anchor(
+        self, messages: list[dict[str, Any]], request: AgentRequest, run: Run,
+        *, count_tokens: Callable[[str], int],
+    ) -> list[dict[str, Any]]:
+        """把事实状态放入本轮发送副本的末尾，维持消息角色和工具配对。"""
+        if (not messages or messages[-1]["role"] not in {"user", "tool"}
+                or run.parent_run_id or run.conversation_id != request.conversation_id
+                or run.metadata.get("task_association_error") or not self._run_visible(run.id, request)):
+            return messages
+
+        tail = messages[-1]
+        if tail["role"] == "tool":
+            observation = json.loads(tail["content"])
+            if _unfinished_observation(observation):
+                return messages
+
+        original_request = run.metadata.get("original_request") or request.user_input
+        latest_user = next((item["content"] for item in reversed(messages) if item["role"] == "user"), request.user_input)
+        # 模型可提议关联旧 Task。只有请求明确指定续做的 Task 才允许在尾部复述旧运行证据。
+        continued_task_id = request.related_task_id if request.task_relation == "continue" and request.related_task_id == run.task_id else None
+        records = self.store.list_tool_results_for_conversation(
+            request.conversation_id, user_id=request.user_id, task_id=continued_task_id,
+            run_id=None if continued_task_id else run.id, limit=5,
+        )
+        if not records and latest_user == original_request and not continued_task_id:
+            return messages
+
+        lines = ["## 当前请求与执行状态（服务端快照）"]
+        fields = [("本次请求原文", original_request)]
+        if latest_user != original_request:
+            fields.append(("最近用户补充", latest_user))
+        for label, value in fields:
+            excerpt = value if len(value) <= 180 else value[:180] + "…"
+            lines.append(f"- {label}：{json.dumps(excerpt, ensure_ascii=False)}")
+        anchor = "\n".join(lines)
+        if count_tokens(anchor) > TASK_ANCHOR_MAX_TOKENS:
+            return messages
+
+        if continued_task_id and (task := self.store.get_task(continued_task_id)) and task.source_message_id:
+            original = self.store.get_message(request.conversation_id, task.source_message_id)
+            if original is not None and original.role == "user" and original.content != original_request:
+                excerpt = original.content if len(original.content) <= 180 else original.content[:180] + "…"
+                line = f"- 明确续做的原始请求：{json.dumps(excerpt, ensure_ascii=False)}"
+                if count_tokens(f"{anchor}\n{line}") <= TASK_ANCHOR_MAX_TOKENS:
+                    anchor += f"\n{line}"
+
+        for call, result in records:
+            if call.name.startswith(("agent.", "conversation.", "knowledge.", "memory.", "tool.")):
+                continue
+            status = result.status.value
+            if result.error is not None:
+                status += f"（{result.error.code}）"
+            resources = self._visible_dataset_ids(result.datasets[:2], request)
+            resources += self._visible_artifact_ids(result.artifacts[:2], request)
+            line = f"- 工具执行记录：{call.name} {status}（{call.id}）"
+            parameters = {
+                key: value for key, value in call.arguments.items()
+                if key in {"distance", "distance_unit", "target_crs"}
+                and isinstance(value, (int, float, str)) and len(str(value)) <= 40
+            }
+            if parameters:
+                line += "，参数 " + json.dumps(parameters, ensure_ascii=False, separators=(",", ":"))
+            if resources:
+                line += f"，产物 {', '.join(resources)}"
+            if count_tokens(f"{anchor}\n{line}") <= TASK_ANCHOR_MAX_TOKENS:
+                anchor += f"\n{line}"
+
+        if tail["role"] == "tool":
+            observation[TASK_ANCHOR_FIELD] = anchor
+            content = json.dumps(observation, ensure_ascii=False, separators=(",", ":"))
+        else:
+            content = f"{tail['content']}\n\n{anchor}"
+        return [*messages[:-1], {**tail, "content": content}]
 
     def _task_reference_visible(self, reference, request: AgentRequest) -> bool:
         kind, identifier = reference["kind"], reference["id"]

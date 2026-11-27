@@ -8,6 +8,7 @@ import pytest
 
 from app.agent.context import (
     ANSWER_PREFIX,
+    TASK_ANCHOR_FIELD,
     _completed_tool_batches,
     compact_model_input,
     model_input_tokens,
@@ -168,6 +169,86 @@ async def test_below_trigger_keeps_normal_results_and_skips_history(store, tmp_p
     assert all(value["output"] == "x" * 2000 for value in observations(model.requests[0].messages).values())
     assert not store.latest_checkpoint(run.id).state["compacted_tool_call_ids"]
     assert model_input_tokens(model.requests[0].messages, model.requests[0].tools, model.count_tokens) == store.get_run(run.id).token_usage.local_input_tokens
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("budget_for_anchor", [True, False])
+async def test_tail_task_anchor_is_optional_and_keeps_protocol(store, tmp_path, budget_for_anchor):
+    loop, request, prepared, protocol, model = await make_loop(store, tmp_path)
+    run = store.associate_task(prepared.run.id, user_id=request.user_id)
+    add_batch(store, run, protocol, 0, sizes=(80,), name="vector.buffer")
+    plain_tokens = measured_input(loop, request, run, protocol, model)
+    if not budget_for_anchor:
+        loop.settings.context_compaction_trigger_ratio = 1
+        loop.settings.model_input_tokens = plain_tokens + 10
+    result = await loop.run(request, prepared=prepared, resume_from=checkpoint(loop, request, run, protocol))
+    assert result.status is AgentResultStatus.SUCCESS
+    outgoing = model.requests[0]
+    tail = outgoing.messages[-1]
+    assert tail["role"] == "tool" and tail["tool_call_id"] == protocol[-1]["tool_call_id"]
+    payload = json.loads(tail["content"])
+    anchor = payload.pop(TASK_ANCHOR_FIELD, None)
+    assert payload == json.loads(protocol[-1]["content"])
+    if budget_for_anchor:
+        assert anchor.count("当前请求与执行状态") == 1
+        assert "current goal" in anchor and "vector.buffer SUCCESS" in anchor
+        assert payload["call_id"] in anchor
+    else:
+        assert anchor is None
+    assert store.latest_checkpoint(run.id).state["protocol_messages"] == protocol
+    assert model_input_tokens(outgoing.messages, outgoing.tools, model.count_tokens) == store.get_run(run.id).token_usage.local_input_tokens
+
+
+@pytest.mark.asyncio
+async def test_tail_task_anchor_uses_current_user_and_scoped_persisted_results(store, tmp_path):
+    loop, request, prepared, protocol, model = await make_loop(store, tmp_path)
+    run = store.associate_task(prepared.run.id, user_id=request.user_id)
+    add_batch(store, run, protocol, 0, sizes=(80,), name="vector.buffer")
+    original_observation = protocol[-1]["content"]
+    unknown = ToolCall(id="uncertain-call", run_id=run.id, name="vector.export")
+    store.save_tool_call(unknown, ToolResult(call_id=unknown.id, status=ToolStatus.UNKNOWN, output="unknown"))
+    other = await loop.prepare_request(request)
+    other_run = store.associate_task(other.run.id, user_id=request.user_id)
+    add_batch(store, other_run, [], 1, sizes=(80,), name="vector.clip")
+    protocol.append({"role": "user", "content": "Change the distance to 300 metres."})
+    messages = loop.context.build(request, run=run, protocol_messages=protocol, append_request=False)
+    view = loop.context.with_task_anchor(messages, request, run, count_tokens=model.count_tokens)
+
+    assert view[-1]["content"].startswith(protocol[-1]["content"])
+    assert "最近用户补充" in view[-1]["content"] and "300 metres" in view[-1]["content"]
+    assert "vector.buffer SUCCESS" in view[-1]["content"]
+    assert "vector.export UNKNOWN" in view[-1]["content"]
+    assert "vector.clip" not in view[-1]["content"]
+    assert messages[-1] == protocol[-1] and view[-2]["content"] == original_observation
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("explicit_continuation", [False, True])
+async def test_tail_anchor_only_recites_old_run_after_explicit_continuation(store, tmp_path, explicit_continuation):
+    loop, request, prepared, _, model = await make_loop(store, tmp_path)
+    old_run = store.associate_task(prepared.run.id, user_id=request.user_id)
+    old_run = old_run.model_copy(update={"status": RunStatus.FAILED})
+    store.save_run(old_run)
+    add_batch(store, old_run, [], 0, sizes=(20,), name="vector.buffer")
+
+    current = AgentRequest(
+        conversation_id=request.conversation_id, user_id=request.user_id, user_input="Measure elevation.",
+        related_task_id=old_run.task_id if explicit_continuation else None,
+        task_relation="continue" if explicit_continuation else None,
+    )
+    store.save_message(Message(conversation_id=current.conversation_id, role="user", content=current.user_input))
+    new = await loop.prepare_request(current)
+    run = store.associate_task(new.run.id, relation="continue", task_id=old_run.task_id, user_id=current.user_id)
+    protocol = [{"role": "user", "content": current.user_input}]
+    add_batch(store, run, protocol, 1, sizes=(20,), name="analysis.zonal_statistics")
+    messages = loop.context.build(current, run=run, protocol_messages=protocol, append_request=False)
+    view = loop.context.with_task_anchor(messages, current, run, count_tokens=model.count_tokens)
+    anchor = json.loads(view[-1]["content"])[TASK_ANCHOR_FIELD]
+
+    assert "Measure elevation." in anchor
+    assert "analysis.zonal_statistics SUCCESS" in anchor
+    assert ("current goal" in anchor) is explicit_continuation
+    assert ("vector.buffer SUCCESS" in anchor) is explicit_continuation
 
 
 @pytest.mark.asyncio
