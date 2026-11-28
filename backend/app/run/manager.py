@@ -18,7 +18,6 @@ from app.core.models import (
     RunStatus,
     TaskStatus,
     TokenUsage,
-    ToolExecutionStatus,
     new_id,
 )
 from app.observability import EventType
@@ -92,11 +91,8 @@ class RunManager:
             if not is_retryable_failed_run(source) or self.is_active(run_id):
                 raise RuntimeError("仅可重试已失败的主运行；副作用未确认的运行不能重试")
             related = [source, *self.store.list_child_runs(run_id)]
-            if any(
-                self.is_active(item.id) or is_execution_inflight(item)
-                or any(status is ToolExecutionStatus.RUNNING for _, status, _ in self.store.list_tool_calls(item.id))
-                for item in related
-            ):
+            if (any(self.is_active(item.id) or is_execution_inflight(item) for item in related)
+                    or self.store.has_running_tool_calls(run_id, include_children=True)):
                 raise RuntimeError("原运行或子运行仍有未结束的执行记录，请先确认执行结果")
             # 重复点击共享仍在运行/等待的新尝试；不启动第二份相同请求。
             for attempt in self.store.list_runs_for_conversation(source.conversation_id):
@@ -161,8 +157,7 @@ class RunManager:
         recovery = self.agent_loop.recovery
         if technical and (user_input is not None or approval_id is not None or approved is not None):
             raise ValueError("技术恢复不能附带用户输入或审批结果")
-        if technical and any(status is ToolExecutionStatus.RUNNING for item in [current, *self.store.list_child_runs(run_id)]
-                             for _, status, _ in self.store.list_tool_calls(item.id)):
+        if technical and self.store.has_running_tool_calls(run_id, include_children=True):
             raise RuntimeError("原调用尚未结束或副作用无法确认，不能重复执行")
         if technical and recovery is not None and recovery.current(run_id).get("published_text"):
             raise RuntimeError("已发布正文的请求不能重放，请在对话中提出新的请求")
@@ -389,11 +384,7 @@ class RunManager:
         for run in self.store.list_runs(limit=10000):
             if run.status is not RunStatus.INTERRUPTED or run.parent_run_id or self.is_active(run.id):
                 continue
-            related = [run, *self.store.list_child_runs(run.id)]
-            if not recovery.can_resume(run) or any(
-                status is ToolExecutionStatus.RUNNING
-                for item in related for _, status, _ in self.store.list_tool_calls(item.id)
-            ):
+            if not recovery.can_resume(run) or self.store.has_running_tool_calls(run.id, include_children=True):
                 continue
             try:
                 await self.continue_run(run.id, user_id=self.store.user_id_for_run(run.id), technical=True, on_result=on_result)

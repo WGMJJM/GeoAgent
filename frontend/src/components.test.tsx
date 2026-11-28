@@ -357,6 +357,7 @@ describe("流式回答", () => {
     vi.spyOn(api, "streamMessage").mockImplementation((...args) => { callbacks = args; return pending; });
     const { container, unmount } = render(<App />);
     await screen.findByRole("button", { name: "删除对话 流式测试" });
+    expect(api.conversations).toHaveBeenCalledOnce();
     const input = screen.getByRole("textbox", { name: "输入消息" });
     fireEvent.change(input, { target: { value: "查看数据" } });
     await waitFor(() => expect((screen.getByRole("button", { name: "发送" }) as HTMLButtonElement).disabled).toBe(false));

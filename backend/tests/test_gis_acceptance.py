@@ -2,13 +2,15 @@ import geopandas as gpd
 import numpy as np
 import pytest
 import rasterio
+from fastapi.testclient import TestClient
 from rasterio.transform import from_origin
-from shapely.geometry import Point
+from shapely.geometry import Point, box
 
-from app.acceptance import CASES
+from app.acceptance import CASES, TEST_USER, _application
+from app.api.app import create_app
 from app.core.models import Dataset, DatasetKind
 from app.demo import write_demo_data
-from app.execution.tools import ToolRegistry
+from app.execution.tools import ToolContext, ToolRegistry
 from app.execution.tools.schema import validate_arguments
 from app.gis.analysis.proximity import distance_summary
 from app.gis.errors import GISFailure
@@ -64,3 +66,34 @@ def test_distance_requires_explicit_target_and_reports_real_distances(tmp_path):
     result = distance_summary(source, target, threshold=1)
     assert result == {"feature_count": 2, "min_distance": 0.0, "max_distance": 500.0,
                       "mean_distance": 250.0, "threshold": 1, "within_threshold": 1}
+
+
+@pytest.mark.parametrize("family,input_key,kind", [
+    ("vector", "population", DatasetKind.VECTOR),
+    ("raster", "dem", DatasetKind.RASTER),
+])
+def test_clip_tools_register_both_inputs_and_link_the_call(tmp_path, demo_files, family, input_key, kind):
+    boundary = tmp_path / "mask.geojson"
+    gpd.GeoDataFrame(geometry=[box(113.99, 22.49, 114.04, 22.53)], crs="EPSG:4326").to_file(boundary)
+    app = _application(tmp_path)
+    with TestClient(create_app(app)) as client:
+        user = client.post("/api/v1/auth/register", json=TEST_USER).json()
+        run = client.post("/api/v1/messages", json={"message": "Test GIS output registration."}).json()["run"]
+        ids = []
+        for path in (demo_files[input_key], boundary):
+            with path.open("rb") as stream:
+                response = client.post("/api/v1/attachments", files={"file": (path.name, stream)})
+            assert response.is_success, response.text
+            ids.append(response.json()["attachment_id"])
+        context = ToolContext(run_id=run["id"], agent_id=run["agent_id"],
+                              call_id="clip-output", services=app.execution_services(user["id"]))
+        result = app.tool_registry.get(f"{family}.clip").handler({"dataset_id": ids[0], "mask_dataset_id": ids[1]}, context)
+        dataset_id, = result["datasets"]
+        dataset = app.store.get_dataset_for_user(dataset_id, user["id"])
+        assert dataset.kind is kind and dataset.source_dataset_ids == ids
+        assert result["output"]["id"] == dataset_id
+        edge, = client.get(f"/api/v1/datasets/{dataset_id}/lineage").json()
+        assert edge["operation"] == f"{family}.clip"
+        assert edge["input_dataset_ids"] == ids
+        assert edge["tool_call_id"] == "clip-output"
+        assert edge["parameters"] == {"mask_dataset_id": ids[1]}

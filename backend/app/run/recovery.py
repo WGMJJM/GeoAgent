@@ -12,7 +12,7 @@ import httpx
 import httpx2
 from openai import APIConnectionError, APIStatusError
 
-from app.core.models import Run, ToolExecutionStatus
+from app.core.models import Run
 from app.observability import EventType
 
 from .checkpoints import RunCheckpointCodec
@@ -116,9 +116,7 @@ class RecoveryController:
         if checkpoint is None or checkpoint.state.get("schema_version", 0) < RunCheckpointCodec.RECOVERY_VERSION:
             return False
         state = checkpoint.state.get("recovery") or {}
-        if state.get("published_text") or any(
-            status is ToolExecutionStatus.RUNNING for _, status, _ in self.store.list_tool_calls(run.id)
-        ):
+        if state.get("published_text") or self.store.has_running_tool_calls(run.id):
             return False
         if checkpoint.state.get("pending_approvals"):
             return False

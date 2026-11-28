@@ -7,7 +7,7 @@ from typing import Any
 from app.execution.tools import ToolContext, ToolRegistry
 from app.tools.gis import metadata
 
-from .common import dataset_from_context, output_path, register_derived
+from .common import dataset_from_context, derived_output, output_path
 
 
 def register(registry: ToolRegistry) -> None:
@@ -28,8 +28,7 @@ def clip(arguments: dict[str, Any], context: ToolContext) -> dict:
     mask_dataset = dataset_from_context(context, arguments.get("mask_dataset_id"))
     target = output_path(context, arguments.get("output_path"), f"{dataset.name}_clipped", ".tif")
     result = context.services["rasters"].clip(dataset, mask_dataset, target, run_id=context.run_id, tool_call_id=arguments.get("tool_call_id"))
-    registered = register_derived(context, result.path, name=target.stem, source_ids=[dataset.id, mask_dataset.id], operation="raster.clip", parameters={"mask_dataset_id": mask_dataset.id}, tool_call_id=arguments.get("tool_call_id"))
-    return {"output": registered.model_dump(mode="json"), "datasets": [registered.id]}
+    return derived_output(context, result)
 
 
 def reproject(arguments: dict[str, Any], context: ToolContext) -> dict:
@@ -37,14 +36,12 @@ def reproject(arguments: dict[str, Any], context: ToolContext) -> dict:
     target_crs = arguments["target_crs"]
     target = output_path(context, arguments.get("output_path"), f"{dataset.name}_projected", ".tif")
     result = context.services["rasters"].reproject(dataset, target_crs, target, run_id=context.run_id, tool_call_id=arguments.get("tool_call_id"))
-    registered = register_derived(context, result.path, name=target.stem, source_ids=[dataset.id], operation="raster.reproject", parameters={"target_crs": target_crs}, tool_call_id=arguments.get("tool_call_id"))
-    return {"output": registered.model_dump(mode="json"), "datasets": [registered.id]}
+    return derived_output(context, result)
 
 
 def slope(arguments: dict[str, Any], context: ToolContext) -> dict:
     dataset = dataset_from_context(context, arguments.get("dataset_id"))
     target = output_path(context, arguments.get("output_path"), f"{dataset.name}_slope", ".tif")
     result = context.services["rasters"].slope(dataset, target, run_id=context.run_id, tool_call_id=arguments.get("tool_call_id"))
-    registered = register_derived(context, result.path, name=target.stem, source_ids=[dataset.id], operation="raster.slope", tool_call_id=arguments.get("tool_call_id"))
-    return {"output": registered.model_dump(mode="json"), "datasets": [registered.id]}
+    return derived_output(context, result)
 

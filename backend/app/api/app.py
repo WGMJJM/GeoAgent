@@ -24,6 +24,7 @@ from app.api.streaming import message_stream
 from app.application import Application
 from app.core.models import (
     AgentRequest,
+    ApprovalRequest,
     ApprovalStatus,
     ReasoningEffort,
     RunStatus,
@@ -132,6 +133,18 @@ def create_app(application: Application | None = None) -> FastAPI:
 
     api = FastAPI(title="GeoAgent API", version="0.1.0", lifespan=lifespan)
     api.state.geoagent = geoagent
+
+    def require_run_access(run_id: str, user_id: str) -> None:
+        if not geoagent.store.run_belongs_to_user(run_id, user_id):
+            raise HTTPException(status_code=404, detail="run not found")
+
+    def get_approval(approval_id: str, user_id: str, *, pending: bool = False) -> ApprovalRequest:
+        approval = geoagent.approvals.get(approval_id, user_id=user_id)
+        if approval is None:
+            raise HTTPException(status_code=404, detail="approval not found")
+        if pending and approval.status is not ApprovalStatus.PENDING:
+            raise HTTPException(status_code=409, detail="审批已经结束")
+        return approval
 
     @api.get("/health")
     async def health() -> dict[str, Any]:
@@ -350,7 +363,8 @@ def create_app(application: Application | None = None) -> FastAPI:
 
     @api.get("/api/v1/runs/{run_id}")
     async def run(run_id: str, current_user: User = Depends(get_current_user)) -> dict[str, Any]:
-        item = geoagent.store.get_run(run_id) if geoagent.store.run_belongs_to_user(run_id, current_user.id) else None
+        require_run_access(run_id, current_user.id)
+        item = geoagent.store.get_run(run_id)
         if item is None:
             raise HTTPException(status_code=404, detail="run not found")
         return item.model_dump(mode="json")
@@ -358,8 +372,8 @@ def create_app(application: Application | None = None) -> FastAPI:
     @api.delete("/api/v1/runs")
     async def delete_runs(body: RunDeleteBody, current_user: User = Depends(get_current_user)) -> dict[str, list[str]]:
         requested = list(dict.fromkeys(run_id.strip() for run_id in body.run_ids if run_id.strip()))
-        if any(not geoagent.store.run_belongs_to_user(run_id, current_user.id) for run_id in requested):
-            raise HTTPException(status_code=404, detail="run not found")
+        for run_id in requested:
+            require_run_access(run_id, current_user.id)
         active = [run_id for run_id in requested if (item := geoagent.store.get_run(run_id)) is not None and (geoagent.run_manager.is_active(run_id) or is_cancellable_run(item))]
         deleted = geoagent.store.delete_runs([run_id for run_id in requested if run_id not in active])
         for run_id in deleted:
@@ -368,8 +382,7 @@ def create_app(application: Application | None = None) -> FastAPI:
 
     @api.delete("/api/v1/runs/{run_id}")
     async def delete_run(run_id: str, current_user: User = Depends(get_current_user)) -> dict[str, bool]:
-        if not geoagent.store.run_belongs_to_user(run_id, current_user.id):
-            raise HTTPException(status_code=404, detail="run not found")
+        require_run_access(run_id, current_user.id)
         item = geoagent.store.get_run(run_id)
         if item is not None and (geoagent.run_manager.is_active(run_id) or is_cancellable_run(item)):
             raise HTTPException(status_code=409, detail="运行中的记录不能删除，请先取消运行")
@@ -380,8 +393,7 @@ def create_app(application: Application | None = None) -> FastAPI:
 
     @api.post("/api/v1/runs/{run_id}/cancel")
     async def cancel_run(run_id: str, current_user: User = Depends(get_current_user)) -> dict[str, Any]:
-        if not geoagent.store.run_belongs_to_user(run_id, current_user.id):
-            raise HTTPException(status_code=404, detail="run not found")
+        require_run_access(run_id, current_user.id)
         if not await geoagent.run_manager.cancel(run_id):
             raise HTTPException(status_code=409, detail="run is not active")
         item = geoagent.store.get_run(run_id)
@@ -389,14 +401,13 @@ def create_app(application: Application | None = None) -> FastAPI:
 
     @api.get("/api/v1/runs/{run_id}/events")
     async def events(run_id: str, current_user: User = Depends(get_current_user)) -> list[dict[str, Any]]:
-        if not geoagent.store.run_belongs_to_user(run_id, current_user.id):
-            raise HTTPException(status_code=404, detail="run not found")
+        require_run_access(run_id, current_user.id)
         return [item.model_dump(mode="json") for item in geoagent.store.list_events(run_id)]
 
     @api.get("/api/v1/artifacts")
     async def artifacts(run_id: str | None = None, current_user: User = Depends(get_current_user)) -> list[dict[str, Any]]:
-        if run_id is not None and not geoagent.store.run_belongs_to_user(run_id, current_user.id):
-            raise HTTPException(status_code=404, detail="run not found")
+        if run_id is not None:
+            require_run_access(run_id, current_user.id)
         return [item.model_dump(mode="json") for item in geoagent.store.list_artifacts_for_user(current_user.id, run_id)]
 
     @api.get("/api/v1/artifacts/{artifact_id}/content")
@@ -413,8 +424,7 @@ def create_app(application: Application | None = None) -> FastAPI:
 
     @api.get("/api/v1/runs/{run_id}/checkpoint")
     async def checkpoint(run_id: str, current_user: User = Depends(get_current_user)) -> dict[str, Any]:
-        if not geoagent.store.run_belongs_to_user(run_id, current_user.id):
-            raise HTTPException(status_code=404, detail="run not found")
+        require_run_access(run_id, current_user.id)
         item = geoagent.store.latest_checkpoint(run_id)
         if item is None:
             raise HTTPException(status_code=404, detail="checkpoint not found")
@@ -426,18 +436,11 @@ def create_app(application: Application | None = None) -> FastAPI:
 
     @api.get("/api/v1/approvals/{approval_id}")
     async def approval(approval_id: str, current_user: User = Depends(get_current_user)) -> dict[str, Any]:
-        item = geoagent.approvals.get(approval_id, user_id=current_user.id)
-        if item is None:
-            raise HTTPException(status_code=404, detail="approval not found")
-        return item.model_dump(mode="json")
+        return get_approval(approval_id, current_user.id).model_dump(mode="json")
 
     @api.post("/api/v1/approvals/{approval_id}/approve")
     async def approve_approval(approval_id: str, body: ApprovalDecisionBody | None = None, current_user: User = Depends(get_current_user)) -> dict[str, Any]:
-        item = geoagent.approvals.get(approval_id, user_id=current_user.id)
-        if item is None:
-            raise HTTPException(status_code=404, detail="approval not found")
-        if item.status is not ApprovalStatus.PENDING:
-            raise HTTPException(status_code=409, detail="审批已经结束")
+        item = get_approval(approval_id, current_user.id, pending=True)
         source = geoagent.store.get_run(item.source_run_id)
         if source is None or geoagent.store.user_id_for_run(source.id) not in {None, current_user.id} or source.status is not RunStatus.WAITING_APPROVAL:
             raise HTTPException(status_code=409, detail="原运行当前不在等待审批状态")
@@ -461,11 +464,7 @@ def create_app(application: Application | None = None) -> FastAPI:
 
     @api.post("/api/v1/approvals/{approval_id}/deny")
     async def deny_approval(approval_id: str, body: ApprovalDecisionBody | None = None, current_user: User = Depends(get_current_user)) -> dict[str, Any]:
-        current = geoagent.approvals.get(approval_id, user_id=current_user.id)
-        if current is None:
-            raise HTTPException(status_code=404, detail="approval not found")
-        if current.status is not ApprovalStatus.PENDING:
-            raise HTTPException(status_code=409, detail="审批已经结束")
+        get_approval(approval_id, current_user.id, pending=True)
         item = geoagent.approvals.deny(approval_id, user_id=current_user.id, note=body.note if body else None, persist=False)
         if item is None:
             raise HTTPException(status_code=404, detail="approval not found")
@@ -479,11 +478,11 @@ def create_app(application: Application | None = None) -> FastAPI:
 
     @api.post("/api/v1/runs/{run_id}/retry")
     async def retry(run_id: str, current_user: User = Depends(get_current_user)) -> dict[str, Any]:
-        previous = geoagent.store.get_run(run_id)
-        if previous is None or not geoagent.store.run_belongs_to_user(run_id, current_user.id):
-            raise HTTPException(status_code=404, detail="run not found")
+        require_run_access(run_id, current_user.id)
         try:
             run = await geoagent.run_manager.retry_run(run_id, user_id=current_user.id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="run not found") from exc
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except (RuntimeError, ValueError) as exc:
@@ -494,8 +493,9 @@ def create_app(application: Application | None = None) -> FastAPI:
 
     @api.post("/api/v1/runs/{run_id}/resume")
     async def resume(run_id: str, current_user: User = Depends(get_current_user)) -> dict[str, Any]:
+        require_run_access(run_id, current_user.id)
         previous = geoagent.store.get_run(run_id)
-        if previous is None or not geoagent.store.run_belongs_to_user(run_id, current_user.id):
+        if previous is None:
             raise HTTPException(status_code=404, detail="run not found")
         checkpoint = geoagent.store.latest_checkpoint(run_id)
         if checkpoint is None:

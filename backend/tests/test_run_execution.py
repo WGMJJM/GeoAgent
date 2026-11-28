@@ -189,9 +189,10 @@ async def test_cancel_before_execution_starts_persists_terminal_result(tmp_path,
 
 
 @pytest.mark.parametrize("status,pending_tool", [
-    (RunStatus.BUDGET_EXCEEDED, False),
-    (RunStatus.INTERRUPTED, False),
-    (RunStatus.INTERRUPTED, True),
+    (RunStatus.BUDGET_EXCEEDED, None),
+    (RunStatus.INTERRUPTED, None),
+    (RunStatus.INTERRUPTED, "parent"),
+    (RunStatus.INTERRUPTED, "child"),
 ])
 def test_resume_rejection_preserves_run_and_explains_conflict(session, status, pending_tool):
     app, client, executions = session
@@ -203,8 +204,12 @@ def test_resume_rejection_preserves_run_and_explains_conflict(session, status, p
         "status": status,
         "metadata": {**run.metadata, "execution_elapsed_seconds": 0 if pending_tool else 30},
     }))
+    tool_run = run
+    if pending_tool == "child":
+        tool_run = Run(conversation_id=run.conversation_id, parent_run_id=run.id, agent_id="subagent:inspect")
+        app.store.save_run(tool_run)
     if pending_tool:
-        app.store.mark_tool_call_running(ToolCall(id="unconfirmed", name="gis.probe", run_id=run.id))
+        assert app.store.mark_tool_call_running(ToolCall(id="unconfirmed", name="gis.probe", run_id=tool_run.id))
     checkpoint = app.store.latest_checkpoint(run.id)
     response = client.post(f"/api/v1/runs/{run.id}/resume")
     assert response.status_code == 409, response.text

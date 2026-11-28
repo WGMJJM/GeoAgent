@@ -1203,6 +1203,15 @@ class StateStore:
             rows = db.execute("SELECT id,name,status,attempt FROM tool_calls WHERE run_id=?", (run_id,)).fetchall()
         return [(row[0], row[1], ToolExecutionStatus(row[2]), row[3]) for row in rows]
 
+    def has_running_tool_calls(self, run_id: str, *, include_children: bool = False) -> bool:
+        run_filter = "run_id=?"
+        args = [ToolExecutionStatus.RUNNING.value, run_id]
+        if include_children:
+            run_filter += " OR run_id IN (SELECT id FROM runs WHERE parent_run_id=?)"
+            args.append(run_id)
+        with self._connect() as db:
+            return db.execute(f"SELECT 1 FROM tool_calls WHERE status=? AND ({run_filter}) LIMIT 1", args).fetchone() is not None
+
     def list_tool_calls(self, run_id: str) -> list[tuple[ToolCall, ToolExecutionStatus, ToolResult | None]]:
         with self._connect() as db:
             rows = db.execute("SELECT * FROM tool_calls WHERE run_id=? ORDER BY created_at,id", (run_id,)).fetchall()
@@ -1692,25 +1701,21 @@ class StateStore:
         return self._model(Dataset, row[0]) if row else None
 
     def list_datasets(self, kind: str | None = None) -> list[Dataset]:
-        query = "SELECT payload_json FROM datasets"
-        args: tuple[Any, ...] = ()
+        return self._list_datasets(kind, [], [])
+
+    def list_datasets_for_user(self, user_id: str, kind: str | None = None) -> list[Dataset]:
+        return self._list_datasets(kind, ["(owner_user_id IS NULL OR owner_user_id=?)"], [user_id])
+
+    def _list_datasets(self, kind: str | None, filters: list[str], args: list[str]) -> list[Dataset]:
         if kind:
-            query += " WHERE json_extract(payload_json, '$.kind')=?"
-            args = (kind,)
+            filters.append("json_extract(payload_json, '$.kind')=?")
+            args.append(kind)
+        query = "SELECT payload_json FROM datasets"
+        if filters:
+            query += " WHERE " + " AND ".join(filters)
         query += " ORDER BY created_at DESC"
         with self._connect() as db:
             rows = db.execute(query, args).fetchall()
-        return [self._model(Dataset, row[0]) for row in rows]
-
-    def list_datasets_for_user(self, user_id: str, kind: str | None = None) -> list[Dataset]:
-        query = "SELECT payload_json FROM datasets WHERE (owner_user_id IS NULL OR owner_user_id=?)"
-        args: list[Any] = [user_id]
-        if kind:
-            query += " AND json_extract(payload_json, '$.kind')=?"
-            args.append(kind)
-        query += " ORDER BY created_at DESC"
-        with self._connect() as db:
-            rows = db.execute(query, tuple(args)).fetchall()
         return [self._model(Dataset, row[0]) for row in rows]
 
     def save_lineage(

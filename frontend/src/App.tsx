@@ -53,6 +53,12 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function withoutConversation<T>(items: Record<string, T>, id: string): Record<string, T> {
+  const next = { ...items };
+  delete next[id];
+  return next;
+}
+
 export function formatDuration(durationMs: number, { live = false }: { live?: boolean } = {}): string {
   const normalized = Math.max(0, durationMs);
   if (!live && normalized < 1000) return "用时 <1秒";
@@ -160,24 +166,21 @@ export function App() {
     setSelectedReasoningEffort((current) => efforts.includes(current as ReasoningEffort) ? current : profile?.default_reasoning_effort ?? efforts[0] ?? "");
   }, [modelStatus, selectedModelProfile]);
 
-  const updateDraft = (id: string, changes: Partial<ConversationDraft>) => {
-    setDraftsByConversation((current) => ({ ...current, [id]: { ...(current[id] ?? emptyDraft()), ...changes } }));
+  const updateDraft = (id: string, update: Partial<ConversationDraft> | ((draft: ConversationDraft) => Partial<ConversationDraft>)) => {
+    setDraftsByConversation((current) => {
+      const draft = current[id] ?? emptyDraft();
+      return { ...current, [id]: { ...draft, ...(typeof update === "function" ? update(draft) : update) } };
+    });
   };
   const setMessage = (value: string) => updateDraft(conversationId, { message: value });
   const setSelectedDatasetIds = (update: string[] | ((current: string[]) => string[])) => {
-    setDraftsByConversation((current) => {
-      const draft = current[conversationId] ?? emptyDraft();
-      return { ...current, [conversationId]: { ...draft, selectedDatasetIds: typeof update === "function" ? update(draft.selectedDatasetIds) : update } };
-    });
+    updateDraft(conversationId, (draft) => ({ selectedDatasetIds: typeof update === "function" ? update(draft.selectedDatasetIds) : update }));
   };
   const useDataset = (id: string) => {
     setSelectedDatasetIds((current) => current.includes(id) ? current : [...current, id]);
   };
   const setUploadedFiles = (update: ConversationDraft["uploadedFiles"] | ((current: ConversationDraft["uploadedFiles"]) => ConversationDraft["uploadedFiles"])) => {
-    setDraftsByConversation((current) => {
-      const draft = current[conversationId] ?? emptyDraft();
-      return { ...current, [conversationId]: { ...draft, uploadedFiles: typeof update === "function" ? update(draft.uploadedFiles) : update } };
-    });
+    updateDraft(conversationId, (draft) => ({ uploadedFiles: typeof update === "function" ? update(draft.uploadedFiles) : update }));
   };
   const setMessagesForConversation = (id: string, update: ChatMessage[] | ((current: ChatMessage[]) => ChatMessage[])) => {
     setMessagesByConversation((current) => ({ ...current, [id]: typeof update === "function" ? update(current[id] ?? []) : update }));
@@ -185,10 +188,7 @@ export function App() {
   const setExecution = (id: string, update: ConversationExecutionState | undefined | ((current: ConversationExecutionState | undefined) => ConversationExecutionState | undefined)) => {
     setExecutionsByConversation((current) => {
       const next = typeof update === "function" ? update(current[id]) : update;
-      const copy = { ...current };
-      if (next) copy[id] = next;
-      else delete copy[id];
-      return copy;
+      return next ? { ...current, [id]: next } : withoutConversation(current, id);
     });
   };
   const setConversationError = (id: string, message: string) => {
@@ -235,9 +235,10 @@ export function App() {
       return next.default_profile ?? profileIds[0] ?? "";
     });
   };
-  const refreshAll = async () => {
+  const refreshAll = async ({ includeConversations = true } = {}) => {
     try {
-      await Promise.all([refreshDatasets(), refreshRuns(), refreshModelStatus(), refreshApprovals(), refreshConversations()]);
+      const refreshes = [refreshDatasets(), refreshRuns(), refreshModelStatus(), refreshApprovals()];
+      await Promise.all(includeConversations ? [...refreshes, refreshConversations()] : refreshes);
     } catch (err) {
       setError(errorMessage(err));
     }
@@ -274,24 +275,22 @@ export function App() {
     }
   };
 
-  const loadConversations = async () => {
-    const next = await api.conversations();
-    setConversations(next);
-    return next;
+  const activateConversation = (id: string) => {
+    setConversationId(id);
+    activeConversationRef.current = id;
+    window.sessionStorage.setItem("geoagent.conversation_id", id);
   };
 
   const initializeConversations = async () => {
     try {
-      let next = await loadConversations();
+      let next = await refreshConversations();
       if (next.length === 0) {
         next = [await api.createConversation()];
         setConversations(next);
       }
       const savedId = window.sessionStorage.getItem("geoagent.conversation_id");
       const selected = next.find((item) => item.id === savedId) ?? next[0];
-      setConversationId(selected.id);
-      activeConversationRef.current = selected.id;
-      window.sessionStorage.setItem("geoagent.conversation_id", selected.id);
+      activateConversation(selected.id);
       await loadConversation(selected.id);
     } catch (err) {
       setError(errorMessage(err));
@@ -314,7 +313,7 @@ export function App() {
     if (!currentUser) return;
     void api.profile().then(setUserProfile).catch((err) => setError(errorMessage(err)));
     void (async () => {
-      await refreshAll();
+      await refreshAll({ includeConversations: false });
       await initializeConversations();
     })();
   }, [currentUser?.id]);
@@ -367,9 +366,7 @@ export function App() {
     setView("chat");
     if (id === conversationId) return;
     setReplyToRunId(null);
-    setConversationId(id);
-    activeConversationRef.current = id;
-    window.sessionStorage.setItem("geoagent.conversation_id", id);
+    activateConversation(id);
     setConversationError(id, "");
     setSelectedRunId(null);
     setRunView();
@@ -381,9 +378,7 @@ export function App() {
       const created = await api.createConversation();
       setReplyToRunId(null);
       setConversations((current) => [created, ...current]);
-      setConversationId(created.id);
-      activeConversationRef.current = created.id;
-      window.sessionStorage.setItem("geoagent.conversation_id", created.id);
+      activateConversation(created.id);
       setMessagesForConversation(created.id, []);
       setRunView();
       updateDraft(created.id, emptyDraft());
@@ -403,29 +398,13 @@ export function App() {
         cancelledRequests.current.add(execution.requestId);
         streamCancels.current[conversation.id]?.();
         delete streamCancels.current[conversation.id];
-        setExecutionsByConversation((current) => {
-          const next = { ...current };
-          delete next[conversation.id];
-          return next;
-        });
+        setExecution(conversation.id, undefined);
       }
       await api.deleteConversation(conversation.id);
       const remaining = conversations.filter((item) => item.id !== conversation.id);
-      setMessagesByConversation((current) => {
-        const next = { ...current };
-        delete next[conversation.id];
-        return next;
-      });
-      setDraftsByConversation((current) => {
-        const next = { ...current };
-        delete next[conversation.id];
-        return next;
-      });
-      setConversationErrors((current) => {
-        const next = { ...current };
-        delete next[conversation.id];
-        return next;
-      });
+      setMessagesByConversation((current) => withoutConversation(current, conversation.id));
+      setDraftsByConversation((current) => withoutConversation(current, conversation.id));
+      setConversationErrors((current) => withoutConversation(current, conversation.id));
       if (conversation.id !== conversationId) {
         setConversations(remaining);
         setPendingDeleteId(null);
@@ -434,8 +413,7 @@ export function App() {
       if (remaining.length === 0) {
         const created = await api.createConversation();
         setConversations([created]);
-        setConversationId(created.id);
-        window.sessionStorage.setItem("geoagent.conversation_id", created.id);
+        activateConversation(created.id);
         setMessagesForConversation(created.id, []);
         setRunView();
         updateDraft(created.id, emptyDraft());
@@ -445,9 +423,7 @@ export function App() {
       }
       const next = remaining[0];
       setConversations(remaining);
-      setConversationId(next.id);
-      activeConversationRef.current = next.id;
-      window.sessionStorage.setItem("geoagent.conversation_id", next.id);
+      activateConversation(next.id);
       await loadConversation(next.id);
       setPendingDeleteId(null);
     } catch (err) {
@@ -712,7 +688,9 @@ export function App() {
       for (const group of shapefiles.values()) {
         uploaded.push(await api.uploadShapefile(group));
       }
-      setDraftsByConversation((current) => ({ ...current, [targetConversationId]: { ...(current[targetConversationId] ?? emptyDraft()), uploadedFiles: [...(current[targetConversationId]?.uploadedFiles ?? []), ...uploaded.map(({ id, name }) => ({ id, name }))] } }));
+      updateDraft(targetConversationId, (draft) => ({
+        uploadedFiles: [...draft.uploadedFiles, ...uploaded.map(({ id, name }) => ({ id, name }))],
+      }));
       await refreshDatasets();
     } catch (err) {
       if (activeConversationRef.current === targetConversationId) setError(errorMessage(err));

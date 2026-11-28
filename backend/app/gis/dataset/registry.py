@@ -58,19 +58,16 @@ class DatasetRegistry:
         if owner is None and not system_owned:
             raise PermissionError("创建数据集必须绑定用户；系统数据请明确指定 system_owned=True")
         if run_id is None and operation is None:
-            existing = next(
-                (item for item in self.store.list_datasets_for_user(owner) if Path(item.path).expanduser().resolve() == target)
-                if owner is not None
-                else (item for item in self.store.list_datasets() if Path(item.path).expanduser().resolve() == target),
-                None,
-            )
+            candidates = self.store.list_datasets_for_user(owner) if owner is not None else self.store.list_datasets()
+            existing = next((item for item in candidates if Path(item.path).expanduser().resolve() == target), None)
             if existing:
                 return existing
+        sources = source_dataset_ids or []
         dataset = self.inspector.inspect(target, name=name)
         dataset = dataset.model_copy(
             update={
                 "created_by_run_id": run_id,
-                "source_dataset_ids": source_dataset_ids or [],
+                "source_dataset_ids": sources,
                 "owner_user_id": owner,
             }
         )
@@ -80,7 +77,7 @@ class DatasetRegistry:
                 lineage_id=new_id("lineage"),
                 run_id=run_id,
                 operation=operation,
-                input_dataset_ids=source_dataset_ids or [],
+                input_dataset_ids=sources,
                 output_dataset_id=dataset.id,
                 tool_call_id=tool_call_id,
                 parameters=parameters or {},

@@ -36,15 +36,21 @@ def output_path(context: ToolContext, requested: str | None, stem: str, suffix: 
     return target
 
 
-def register_derived(
+def derived_output(
     context: ToolContext,
-    path: str | Path,
+    result: Dataset,
     *,
-    name: str | None,
-    source_ids: list[str],
-    operation: str,
+    operation: str | None = None,
     parameters: dict[str, Any] | None = None,
-    tool_call_id: str | None = None,
-) -> Dataset:
+    details: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     registry = context.services["registry"]
-    return registry.register_path(path, name=name, run_id=context.run_id, source_dataset_ids=source_ids, operation=operation, parameters=parameters, tool_call_id=tool_call_id or context.call_id)
+    registered = registry.register_path(
+        result.path, name=result.name, run_id=context.run_id,
+        source_dataset_ids=result.source_dataset_ids,
+        operation=operation or result.metadata["operation"],
+        parameters=result.metadata["parameters"] if parameters is None else parameters,
+        tool_call_id=result.metadata["tool_call_id"] or context.call_id,
+    )
+    dataset = registered.model_dump(mode="json")
+    return {"output": dataset if details is None else {"dataset": dataset, **details}, "datasets": [registered.id]}

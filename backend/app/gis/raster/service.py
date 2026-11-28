@@ -11,7 +11,8 @@ import rasterio
 from rasterio.mask import mask
 from rasterio.warp import Resampling, calculate_default_transform, reproject
 
-from app.core.models import Dataset, DatasetKind, ErrorCategory, new_id
+from app.core.models import Dataset, DatasetKind, ErrorCategory
+from app.gis.dataset.derived import derived_dataset
 from app.gis.errors import GISFailure
 from app.gis.raster.validator import raster_summary
 
@@ -59,7 +60,7 @@ class RasterService:
             profile = source.profile.copy()
             profile.update(height=clipped.shape[1], width=clipped.shape[2], transform=transform)
             _write_raster(output_path, profile, clipped)
-        return _derived_raster(dataset, output_path, run_id, "raster.clip", tool_call_id, mask_dataset_id=mask_dataset.id)
+        return derived_dataset((dataset, mask_dataset), output_path, DatasetKind.RASTER, run_id, "raster.clip", tool_call_id, mask_dataset_id=mask_dataset.id)
 
     def reproject(
         self,
@@ -89,7 +90,7 @@ class RasterService:
                         dst_crs=target_crs,
                         resampling=Resampling.nearest,
                     )
-        return _derived_raster(dataset, output_path, run_id, "raster.reproject", tool_call_id, target_crs=target_crs)
+        return derived_dataset((dataset,), output_path, DatasetKind.RASTER, run_id, "raster.reproject", tool_call_id, target_crs=target_crs)
 
     def slope(
         self,
@@ -117,7 +118,7 @@ class RasterService:
             profile = source.profile.copy()
             profile.update(dtype="float32", count=1, nodata=nodata)
             _write_raster(output_path, profile, slope_degrees[np.newaxis, ...])
-        return _derived_raster(dataset, output_path, run_id, "raster.slope", tool_call_id)
+        return derived_dataset((dataset,), output_path, DatasetKind.RASTER, run_id, "raster.slope", tool_call_id)
 
 
 def _write_raster(output_path: str | Path, profile: dict[str, Any], values: np.ndarray) -> None:
@@ -128,24 +129,3 @@ def _write_raster(output_path: str | Path, profile: dict[str, Any], values: np.n
             destination.write(values)
     except Exception as exc:
         raise GISFailure("RASTER_WRITE_FAILED", f"无法写出栅格结果：{exc}", category=ErrorCategory.RASTER) from exc
-
-
-def _derived_raster(
-    source: Dataset,
-    output_path: str | Path,
-    run_id: str | None,
-    operation: str,
-    tool_call_id: str | None,
-    **parameters: Any,
-) -> Dataset:
-    target = Path(output_path).expanduser().resolve()
-    return Dataset(
-        id=new_id("ds"),
-        name=target.stem,
-        kind=DatasetKind.RASTER,
-        path=str(target),
-        format=target.suffix.lower().lstrip("."),
-        source_dataset_ids=[source.id],
-        created_by_run_id=run_id,
-        metadata={"operation": operation, "parameters": parameters, "tool_call_id": tool_call_id},
-    )

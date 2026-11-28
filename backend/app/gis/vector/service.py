@@ -12,8 +12,9 @@ from typing import Any
 import geopandas as gpd
 from pyproj import CRS
 
-from app.core.models import Dataset, DatasetKind, ErrorCategory, new_id
+from app.core.models import Dataset, DatasetKind, ErrorCategory
 from app.gis.crs.validator import require_crs, require_projected
+from app.gis.dataset.derived import derived_dataset
 from app.gis.errors import GISFailure
 from app.gis.vector.validator import validate_frame
 
@@ -50,7 +51,7 @@ class VectorService:
         except ImportError:
             frame["geometry"] = frame.geometry.apply(lambda value: value.buffer(0) if value is not None and not value.is_valid else value)
         self._write(frame, output_path)
-        return _derived_dataset(dataset, output_path, run_id, "vector.repair", tool_call_id)
+        return derived_dataset((dataset,), output_path, DatasetKind.VECTOR, run_id, "vector.repair", tool_call_id)
 
     def reproject(
         self,
@@ -68,7 +69,7 @@ class VectorService:
         except Exception as exc:
             raise GISFailure("REPROJECT_FAILED", f"重投影失败：{exc}", category=ErrorCategory.CRS) from exc
         self._write(transformed, output_path)
-        return _derived_dataset(dataset, output_path, run_id, "crs.reproject", tool_call_id, target_crs=target_crs)
+        return derived_dataset((dataset,), output_path, DatasetKind.VECTOR, run_id, "crs.reproject", tool_call_id, target_crs=target_crs)
 
     def buffer(
         self,
@@ -92,7 +93,7 @@ class VectorService:
         except Exception as exc:
             raise GISFailure("BUFFER_FAILED", f"缓冲区计算失败：{exc}", category=ErrorCategory.GEOMETRY) from exc
         self._write(result, output_path)
-        return _derived_dataset(dataset, output_path, run_id, "vector.buffer", tool_call_id, distance=distance)
+        return derived_dataset((dataset,), output_path, DatasetKind.VECTOR, run_id, "vector.buffer", tool_call_id, distance=distance)
 
     def clip(
         self,
@@ -114,7 +115,7 @@ class VectorService:
         except Exception as exc:
             raise GISFailure("CLIP_FAILED", f"裁剪失败：{exc}", category=ErrorCategory.GEOMETRY) from exc
         self._write(result, output_path)
-        return _derived_dataset(dataset, output_path, run_id, "vector.clip", tool_call_id, mask_dataset_id=mask.id)
+        return derived_dataset((dataset, mask), output_path, DatasetKind.VECTOR, run_id, "vector.clip", tool_call_id, mask_dataset_id=mask.id)
 
     def intersection(
         self,
@@ -138,7 +139,7 @@ class VectorService:
         except Exception as exc:
             raise GISFailure("INTERSECTION_FAILED", f"相交分析失败：{exc}", category=ErrorCategory.GEOMETRY) from exc
         self._write(result, output_path)
-        return _derived_dataset(left_dataset, output_path, run_id, "vector.intersection", tool_call_id, right_dataset_id=right_dataset.id)
+        return derived_dataset((left_dataset, right_dataset), output_path, DatasetKind.VECTOR, run_id, "vector.intersection", tool_call_id, right_dataset_id=right_dataset.id)
 
     def dissolve(
         self,
@@ -155,7 +156,7 @@ class VectorService:
         result = frame.dissolve(by=by, as_index=False) if by else frame.dissolve(as_index=False)
         validate_frame(result)
         self._write(result, output_path)
-        return _derived_dataset(dataset, output_path, run_id, "vector.dissolve", tool_call_id, by=by)
+        return derived_dataset((dataset,), output_path, DatasetKind.VECTOR, run_id, "vector.dissolve", tool_call_id, by=by)
 
     def spatial_join(
         self,
@@ -177,7 +178,7 @@ class VectorService:
         except Exception as exc:
             raise GISFailure("SPATIAL_JOIN_FAILED", f"空间连接失败：{exc}", category=ErrorCategory.GEOMETRY) from exc
         self._write(result, output_path)
-        return _derived_dataset(left_dataset, output_path, run_id, "vector.spatial_join", tool_call_id, right_dataset_id=right_dataset.id, predicate=predicate)
+        return derived_dataset((left_dataset, right_dataset), output_path, DatasetKind.VECTOR, run_id, "vector.spatial_join", tool_call_id, right_dataset_id=right_dataset.id, predicate=predicate)
 
     def _write(self, frame: gpd.GeoDataFrame, output_path: str | Path) -> None:
         target = Path(output_path).expanduser().resolve()
@@ -208,25 +209,3 @@ def _align_crs(left: gpd.GeoDataFrame, right: gpd.GeoDataFrame) -> None:
             category=ErrorCategory.CRS,
             details={"left_crs": str(left.crs), "right_crs": str(right.crs), "repairable": True},
         )
-
-
-def _derived_dataset(
-    source: Dataset,
-    output_path: str | Path,
-    run_id: str | None,
-    operation: str,
-    tool_call_id: str | None,
-    **parameters: Any,
-) -> Dataset:
-    target = Path(output_path).expanduser().resolve()
-    return Dataset(
-        id=new_id("ds"),
-        name=target.stem,
-        kind=DatasetKind.VECTOR,
-        path=str(target),
-        format=target.suffix.lower().lstrip("."),
-        source_dataset_ids=[source.id],
-        created_by_run_id=run_id,
-        crs=None,
-        metadata={"operation": operation, "parameters": parameters, "tool_call_id": tool_call_id},
-    )
