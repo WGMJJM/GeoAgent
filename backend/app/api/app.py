@@ -31,8 +31,8 @@ from app.core.models import (
     UserView,
     new_id,
 )
-from app.gis.preview import DatasetPreview
 from app.gis.download import package_shapefile
+from app.gis.preview import DatasetPreview
 from app.run.checkpoints import RunCheckpointCodec
 from app.run.lifecycle import record_approval_decision
 from app.run.predicates import is_cancellable_run, is_resumable_run
@@ -510,11 +510,20 @@ def create_app(application: Application | None = None) -> FastAPI:
             raise HTTPException(status_code=409, detail="该运行正在等待审批，请先处理审批请求")
         if previous.status is RunStatus.FAILED:
             raise HTTPException(status_code=409, detail="业务失败应通过重试继续，不能直接技术恢复")
+        if previous.status is RunStatus.BUDGET_EXCEEDED:
+            raise HTTPException(status_code=409, detail="原运行的执行预算已用尽，无法从检查点恢复")
         if not is_resumable_run(previous, has_checkpoint=True):
             raise HTTPException(status_code=409, detail=f"运行状态 {previous.status.value} 不支持技术恢复")
         if RunCheckpointCodec.request(checkpoint.state) is None:
             raise HTTPException(status_code=409, detail="checkpoint 缺少原始请求")
-        run = await geoagent.run_manager.continue_run(run_id, user_id=current_user.id, technical=True)
+        try:
+            run = await geoagent.run_manager.continue_run(run_id, user_id=current_user.id, technical=True)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="run not found") from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except (RuntimeError, ValueError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         result = await geoagent.conversations.wait(run.id, force_assistant=True)
         return {"resumed_from": run_id, "run_id": run.id, "checkpoint": checkpoint.id, "result": result.model_dump(mode="json")}
 

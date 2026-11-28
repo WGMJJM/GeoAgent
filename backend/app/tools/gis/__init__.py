@@ -107,7 +107,7 @@ _SCHEMAS: dict[str, dict[str, Any]] = {
             "target_dataset_id": _DATASET_ID,
             "threshold": {"type": "number", "minimum": 0},
         },
-        required=("source_dataset_id",),
+        required=("source_dataset_id", "target_dataset_id"),
     ),
     "analysis.zonal_statistics": _schema(
         {"zones_dataset_id": _DATASET_ID, "raster_dataset_id": _DATASET_ID},

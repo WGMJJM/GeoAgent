@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
+from functools import partial
 
 from app.core.models import (
     AgentRequest,
@@ -71,9 +72,9 @@ class ConversationService:
         on_run: Callable[[Run], Awaitable[None]] | None = None,
         on_model_delta: Callable[[str, TokenUsage], Awaitable[None]] | None = None,
     ) -> Run:
-        await self._save_user_message(request)
         return await self.run_manager.submit(
             request,
+            save_user_message=partial(self._save_user_message, request),
             on_run=on_run,
             on_model_delta=on_model_delta,
         )
@@ -86,7 +87,6 @@ class ConversationService:
         on_run: Callable[[Run], Awaitable[None]] | None = None,
         on_model_delta: Callable[[str, TokenUsage], Awaitable[None]] | None = None,
     ) -> tuple[Run, AgentResult]:
-        await self._save_user_message(request)
         run = await self.run_manager.continue_run(
             run_id,
             user_input=request.user_input,
@@ -95,6 +95,7 @@ class ConversationService:
             attachment_ids=request.attachment_ids,
             model_profile=request.model_profile,
             reasoning_effort=request.reasoning_effort,
+            save_user_message=partial(self._save_user_message, request),
             on_run=on_run,
             on_model_delta=on_model_delta,
         )
@@ -126,20 +127,19 @@ class ConversationService:
                     user_id=user_id,
                 )
 
-    async def _save_user_message(self, request: AgentRequest) -> None:
+    async def _save_user_message(self, request: AgentRequest) -> str:
         self.ensure(request.conversation_id, DEFAULT_CONVERSATION_TITLE, user_id=request.user_id)
         self.set_title_if_default(request.conversation_id, request.user_input, user_id=request.user_id)
         dataset_ids = list(dict.fromkeys([*request.dataset_ids, *request.attachment_ids]))
-        await self.memory.save_message(
-            Message(
-                id=new_id("msg"),
-                conversation_id=request.conversation_id,
-                role="user",
-                content=request.user_input,
-                dataset_ids=dataset_ids,
-            ),
-            user_id=request.user_id,
+        message = Message(
+            id=new_id("msg"),
+            conversation_id=request.conversation_id,
+            role="user",
+            content=request.user_input,
+            dataset_ids=dataset_ids,
         )
+        await self.memory.save_message(message, user_id=request.user_id)
+        return message.id
 
     def set_title_if_default(self, conversation_id: str, first_user_message: str, *, user_id: str | None = None) -> None:
         """只在默认标题阶段写入首条用户消息标题，后续消息不改名。"""

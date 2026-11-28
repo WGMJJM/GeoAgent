@@ -12,6 +12,7 @@ from app.agent.context import ANSWER_PREFIX
 from app.agent.tasks import TASK_FEEDBACK_PREFIX
 from app.api.app import create_app
 from app.core.models import (
+    AgentRequest,
     Run,
     RunStatus,
     TaskStatus,
@@ -147,6 +148,8 @@ def test_run_reference_permission_and_legacy_continue_rejected_before_execution(
     app, client, executions = session
     app.model_adapter = Sequence(ModelResponse(content=ANSWER_PREFIX + "old"))
     old = client.post("/api/v1/messages", json={"message": "Old."}).json()["run"]
+    history = f"/api/v1/conversations/{old['conversation_id']}/messages"
+    before = client.get(history).json()
     response = client.post("/api/v1/messages", json={
         "message": "Continue.", "conversation_id": old["conversation_id"],
         "related_task_id": old["task_id"], "task_relation": "continue",
@@ -155,6 +158,60 @@ def test_run_reference_permission_and_legacy_continue_rejected_before_execution(
     response = client.post("/api/v1/messages", json={"message": "Other chat.", "referenced_run_ids": [old["id"]]})
     assert response.status_code == 403
     assert len(app.store.list_runs()) == 1
+    assert client.get(history).json() == before
+    assert len(client.get("/api/v1/conversations").json()) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during_publication", [False, True])
+async def test_cancel_before_execution_starts_persists_terminal_result(tmp_path, during_publication):
+    app = _application(tmp_path)
+    app.start()
+    app.model_adapter = Sequence()
+    try:
+        async def on_run(run):
+            assert await app.run_manager.cancel(run.id)
+
+        request = AgentRequest(user_input="Cancel before the first model call")
+        run = await app.conversations.submit(request, on_run=on_run if during_publication else None)
+        if not during_publication:
+            # No suspension until cancel() waits for cleanup.
+            assert await app.run_manager.cancel(run.id)
+        result = await app.conversations.wait(run.id)
+        saved = app.store.get_run(run.id)
+        assert result.error == "CANCELLED" and saved.status is RunStatus.CANCELLED
+        assert app.store.get_task(saved.task_id).status is TaskStatus.CANCELLED
+        assert not app.run_manager.is_active(run.id) and not app.model_adapter.requests
+        assert not app.store.list_tool_calls(run.id)
+        assert [event.event_type for event in app.store.list_events(run.id)].count("RunCancelled") == 1
+    finally:
+        await app.close()
+
+
+@pytest.mark.parametrize("status,pending_tool", [
+    (RunStatus.BUDGET_EXCEEDED, False),
+    (RunStatus.INTERRUPTED, False),
+    (RunStatus.INTERRUPTED, True),
+])
+def test_resume_rejection_preserves_run_and_explains_conflict(session, status, pending_tool):
+    app, client, executions = session
+    app.model_adapter = Sequence(ModelResponse(content=ANSWER_PREFIX + "First result"))
+    info = client.post("/api/v1/messages", json={"message": "Original request."}).json()["run"]
+    run = app.store.get_run(info["id"])
+    app.run_manager.execution_timeout_seconds = 30
+    app.store.save_run(run.model_copy(update={
+        "status": status,
+        "metadata": {**run.metadata, "execution_elapsed_seconds": 0 if pending_tool else 30},
+    }))
+    if pending_tool:
+        app.store.mark_tool_call_running(ToolCall(id="unconfirmed", name="gis.probe", run_id=run.id))
+    checkpoint = app.store.latest_checkpoint(run.id)
+    response = client.post(f"/api/v1/runs/{run.id}/resume")
+    assert response.status_code == 409, response.text
+    assert ("副作用" if pending_tool else "预算") in response.json()["detail"]
+    assert app.store.get_run(run.id).status is status
+    assert app.store.latest_checkpoint(run.id) == checkpoint
+    assert len(app.model_adapter.requests) == 1 and not executions
 
 
 @pytest.mark.parametrize("inflight", [False, True])

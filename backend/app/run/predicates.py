@@ -11,7 +11,7 @@ EXECUTION_INFLIGHT_STATUSES = frozenset(
     }
 )
 HUMAN_WAITING_STATUSES = frozenset({RunStatus.WAITING_USER, RunStatus.WAITING_APPROVAL})
-TECHNICAL_RESUMABLE_STATUSES = frozenset({RunStatus.INTERRUPTED, RunStatus.CANCELLED, RunStatus.BUDGET_EXCEEDED})
+TECHNICAL_RESUMABLE_STATUSES = frozenset({RunStatus.INTERRUPTED, RunStatus.CANCELLED})
 
 
 def is_execution_inflight(run: Run) -> bool:

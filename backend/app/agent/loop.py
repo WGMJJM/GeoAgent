@@ -183,6 +183,7 @@ class AgentLoop:
         request: AgentRequest,
         *,
         metadata: dict[str, object] | None = None,
+        save_user_message: Callable[[], Awaitable[str]] | None = None,
     ) -> LoopPreparedRequest:
         """建立独立 Run，由后端创建归档 Task；执行归属由明确的 Run 入口决定。"""
 
@@ -204,6 +205,10 @@ class AgentLoop:
                     or not self.context._run_visible(source_id, request)):
                 raise PermissionError("引用的运行不存在或不属于当前会话")
 
+        if save_user_message is None:
+            message_id = self.context.conversation_memory.latest_user_message_id(request.conversation_id, user_id=request.user_id)
+        else:
+            message_id = await save_user_message()
         run = Run(
             conversation_id=request.conversation_id,
             agent_id="agent-loop",
@@ -215,7 +220,7 @@ class AgentLoop:
                 "referenced_run_ids": request.referenced_run_ids,
                 "model_profile": request.model_profile,
                 "reasoning_effort": request.reasoning_effort,
-                "original_request_message_id": self.context.conversation_memory.latest_user_message_id(request.conversation_id, user_id=request.user_id),
+                "original_request_message_id": message_id,
                 "protocol_version": 1,
                 **(metadata or {}),
             },

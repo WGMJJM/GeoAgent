@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
 from app.core.models import (
@@ -32,13 +33,20 @@ from app.run.predicates import (
 )
 
 
+@dataclass
+class _Execution:
+    task: asyncio.Task[AgentResult] = field(init=False)
+    started: bool = False
+    cancel_requested: bool = False
+
+
 class RunManager:
     def __init__(self, agent_loop, store, metrics=None, *, execution_timeout_seconds: float | None = None) -> None:
         self.agent_loop = agent_loop
         self.store = store
         self.metrics = metrics
         self.execution_timeout_seconds = execution_timeout_seconds
-        self._active: dict[str, asyncio.Task[AgentResult]] = {}
+        self._active: dict[str, _Execution] = {}
         self._finished: dict[str, AgentResult] = {}
         self._retry_locks: dict[str, asyncio.Lock] = {}
         self._resume_locks: dict[str, asyncio.Lock] = {}
@@ -48,10 +56,13 @@ class RunManager:
         request: AgentRequest,
         *,
         metadata: dict[str, object] | None = None,
+        save_user_message: Callable[[], Awaitable[str]] | None = None,
         on_run: Callable[[Run], Awaitable[None]] | None = None,
         on_model_delta: Callable[[str, TokenUsage], Awaitable[None]] | None = None,
     ) -> Run:
-        prepared = await self.agent_loop.prepare_request(request, metadata=metadata)
+        prepared = await self.agent_loop.prepare_request(
+            request, metadata=metadata, save_user_message=save_user_message,
+        )
         if on_run is not None:
             await on_run(prepared.run)
         await self.agent_loop.trace.emit(
@@ -61,8 +72,7 @@ class RunManager:
             payload={"request_id": request.request_id},
             agent_id=prepared.run.agent_id,
         )
-        execution = asyncio.create_task(self._execute(prepared, on_model_delta=on_model_delta))
-        self._active[prepared.run.id] = execution
+        self._start_execution(prepared, on_model_delta=on_model_delta)
         if self.metrics:
             self.metrics.increment("runs.submitted")
         return prepared.run
@@ -136,6 +146,7 @@ class RunManager:
         approval_id: str | None = None,
         approved: bool | None = None,
         technical: bool = False,
+        save_user_message: Callable[[], Awaitable[str]] | None = None,
         on_run: Callable[[Run], Awaitable[None]] | None = None,
         on_model_delta: Callable[[str, TokenUsage], Awaitable[None]] | None = None,
         on_result: Callable[[str, AgentResult], Awaitable[None]] | None = None,
@@ -162,6 +173,8 @@ class RunManager:
         failed_recovery = recovery is not None and current.status is RunStatus.FAILED and recovery.can_resume(current)
         if technical and not (failed_recovery or is_resumable_run(current, has_checkpoint=self.store.latest_checkpoint(run_id) is not None)):
             raise RuntimeError("运行当前不支持技术恢复")
+        if technical and (remaining := self._remaining_execution_time(current)) is not None and remaining <= 0:
+            raise RuntimeError("原运行的总执行时间预算已用尽，无法从检查点恢复")
         if user_input is None and approved is None and not technical:
             raise ValueError("连续恢复必须提供用户输入或审批结果")
         if (approval_id is None) != (approved is None):
@@ -192,6 +205,8 @@ class RunManager:
                 "attachment_ids": list(dict.fromkeys([*saved_request.attachment_ids, *(attachment_ids or [])])),
             }
         )
+        if save_user_message is not None:
+            await save_user_message()
         domain_task = self.store.get_task(current.task_id) if current.task_id and not current.parent_run_id else None
         resumed, _ = resume_lifecycle(self.store, current, domain_task, metadata={"last_continuation": continuation["type"]})
         if technical and recovery is not None:
@@ -200,13 +215,11 @@ class RunManager:
                 recovery.store.update_recovery(run_id, {**state, "status": "failed", "retryable": True,
                                                         "error_code": "PROCESS_RESTARTED"})
         prepared = self.agent_loop.prepare_resume(request, resumed)
+        self._finished.pop(run_id, None)
         if on_run is not None:
             await on_run(resumed)
-        execution = asyncio.create_task(
-            self._execute(prepared, checkpoint, continuation=continuation, on_model_delta=on_model_delta, on_result=on_result)
-        )
-        self._active[run_id] = execution
-        self._finished.pop(run_id, None)
+        self._start_execution(prepared, checkpoint, continuation=continuation,
+                              on_model_delta=on_model_delta, on_result=on_result)
         if self.metrics:
             self.metrics.increment("runs.continued")
         return resumed
@@ -220,7 +233,7 @@ class RunManager:
         if not request.user_id or not self.store.run_belongs_to_user(current.id, request.user_id):
             raise PermissionError("子 Run 身份无效")
         prepared = self.agent_loop.prepare_child_request(request, current)
-        self._active[current.id] = asyncio.create_task(self._execute(prepared))
+        self._start_execution(prepared)
         return prepared.run
 
     async def cancel_children(self, parent_run_id: str) -> None:
@@ -232,9 +245,30 @@ class RunManager:
             elif is_cancellable_run(child):
                 await self.cancel(child.id)
 
+    def _remaining_execution_time(self, run: Run) -> float | None:
+        if self.execution_timeout_seconds is None:
+            return None
+        remaining = self.execution_timeout_seconds - float(run.metadata.get("execution_elapsed_seconds", 0))
+        parent = self.store.get_run(run.parent_run_id) if run.parent_run_id else None
+        now = datetime.now(UTC)
+        for item in (run, parent):
+            if item is not None and (deadline := item.metadata.get("execution_deadline_at")):
+                remaining = min(remaining, (datetime.fromisoformat(deadline) - now).total_seconds())
+        return max(0, remaining)
+
+    def _start_execution(self, prepared, checkpoint: Checkpoint | None = None, **options) -> None:
+        # on_run / trace callbacks can yield after publishing the ID, so it may already be cancelled.
+        run = self.store.get_run(prepared.run.id)
+        if run is None or not is_execution_inflight(run):
+            return
+        execution = _Execution()
+        self._active[prepared.run.id] = execution
+        execution.task = asyncio.create_task(self._execute(prepared, execution, checkpoint, **options))
+
     async def _execute(
         self,
         prepared,
+        execution: _Execution,
         checkpoint: Checkpoint | None = None,
         *,
         continuation: dict[str, object] | None = None,
@@ -245,6 +279,12 @@ class RunManager:
         started = time.perf_counter()
         budget_used = float(run.metadata.get("execution_elapsed_seconds", 0))
         try:
+            execution.started = True
+            if execution.cancel_requested:
+                raise asyncio.CancelledError
+            remaining = self._remaining_execution_time(run)
+            if remaining is not None and remaining <= 0:
+                raise TimeoutError
             execute = self.agent_loop.run(
                 prepared.request,
                 prepared=prepared,
@@ -252,24 +292,13 @@ class RunManager:
                 continuation=continuation,
                 on_model_delta=on_model_delta,
             )
-            if self.execution_timeout_seconds is None:
+            if remaining is None:
                 result = await execute
             else:
-                remaining = max(0, self.execution_timeout_seconds - budget_used)
-                deadline = run.metadata.get("execution_deadline_at")
-                if deadline:
-                    remaining = min(remaining, max(0, (datetime.fromisoformat(deadline) - datetime.now(UTC)).total_seconds()))
-                if run.parent_run_id:
-                    parent = self.store.get_run(run.parent_run_id)
-                    if parent and parent.metadata.get("execution_deadline_at"):
-                        remaining = min(remaining, max(0, (datetime.fromisoformat(parent.metadata["execution_deadline_at"]) - datetime.now(UTC)).total_seconds()))
                 budget_used = max(budget_used, self.execution_timeout_seconds - remaining)
                 latest = self.store.get_run(run.id) or run
                 self.store.save_run(latest.model_copy(update={"metadata": {**latest.metadata,
                     "execution_deadline_at": (datetime.now(UTC) + timedelta(seconds=remaining)).isoformat()}}))
-                if remaining <= 0:
-                    execute.close()
-                    raise TimeoutError
                 result = await asyncio.wait_for(execute, timeout=max(0.001, remaining))
             self._finished[run.id] = result
             if self.metrics:
@@ -322,9 +351,9 @@ class RunManager:
         return result
 
     async def wait(self, run_id: str) -> AgentResult:
-        task = self._active.get(run_id)
-        if task is not None:
-            return await task
+        execution = self._active.get(run_id)
+        if execution is not None:
+            return await asyncio.shield(execution.task)
         if run_id in self._finished:
             return self._finished[run_id]
         run = self.store.get_run(run_id)
@@ -335,8 +364,8 @@ class RunManager:
         raise KeyError(f"运行不存在或尚未提交：{run_id}")
 
     def is_active(self, run_id: str) -> bool:
-        task = self._active.get(run_id)
-        return task is not None and not task.done()
+        execution = self._active.get(run_id)
+        return execution is not None and not execution.task.done()
 
     def forget(self, run_id: str) -> None:
         self._finished.pop(run_id, None)
@@ -379,12 +408,16 @@ class RunManager:
         run = self.store.get_run(run_id)
         if run is None or not is_cancellable_run(run):
             return False
-        task = self._active.get(run_id)
-        if task and not task.done():
-            self.agent_loop.executor.cancel_run(run_id)
-            task.cancel()
-            await task
-            if self.metrics:
+        execution = self._active.get(run_id)
+        if execution and not execution.task.done():
+            first_request = not execution.cancel_requested
+            if first_request:
+                execution.cancel_requested = True
+                if execution.started:
+                    self.agent_loop.executor.cancel_run(run_id)
+                    execution.task.cancel()
+            await asyncio.shield(execution.task)
+            if first_request and self.metrics:
                 self.metrics.increment("runs.cancelled")
             return True
         await self._stop_run(

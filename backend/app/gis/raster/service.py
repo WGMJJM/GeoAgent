@@ -104,14 +104,18 @@ class RasterService:
                 raise GISFailure("CRS_MISSING", "DEM 没有 CRS，无法解释坡度单位。", category=ErrorCategory.CRS)
             if source.crs.is_geographic:
                 raise GISFailure("CRS_UNIT_MISMATCH", "坡度计算需要米制投影 CRS，请先重投影 DEM。", category=ErrorCategory.CRS, details={"source_crs": str(source.crs), "repairable": True})
-            elevation = source.read(1).astype("float32")
+            if source.width < 2 or source.height < 2:
+                raise GISFailure("RASTER_TOO_SMALL", "坡度计算要求 DEM 至少有两行和两列。", category=ErrorCategory.RASTER)
+            # 缺失值不参与差分，依赖缺失邻居的梯度也标为无效。
+            elevation = source.read(1, masked=True).astype("float32").filled(np.nan)
+            elevation[~np.isfinite(elevation)] = np.nan
             x_res, y_res = source.res
             gy, gx = np.gradient(elevation, y_res, x_res)
             slope_degrees = np.degrees(np.arctan(np.hypot(gx, gy))).astype("float32")
+            nodata = -9999.0
+            slope_degrees[~(np.isfinite(elevation) & np.isfinite(gx) & np.isfinite(gy))] = nodata
             profile = source.profile.copy()
-            profile.update(dtype="float32", count=1, nodata=-9999.0)
-            if source.nodata is not None:
-                slope_degrees[elevation == source.nodata] = -9999.0
+            profile.update(dtype="float32", count=1, nodata=nodata)
             _write_raster(output_path, profile, slope_degrees[np.newaxis, ...])
         return _derived_raster(dataset, output_path, run_id, "raster.slope", tool_call_id)
 

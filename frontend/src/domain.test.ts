@@ -21,6 +21,7 @@ describe("运行状态谓词", () => {
     expect(isCancellable(run("WAITING_APPROVAL"))).toBe(true);
     expect(isResumable(run("INTERRUPTED"))).toBe(true);
     expect(isResumable(run("FAILED"))).toBe(false);
+    expect(isResumable(run("BUDGET_EXCEEDED"))).toBe(false);
     expect(isRetryable(run("FAILED"))).toBe(true);
     expect(isRetryable(run("CANCELLED"))).toBe(false);
     expect(isRetryable(run("WAITING_USER"))).toBe(false);
