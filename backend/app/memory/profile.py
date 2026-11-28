@@ -47,13 +47,11 @@ class UserProfileService:
 
 
 def _language(value: Any) -> str:
-    normalized = str(value).strip()
+    normalized = str(value).strip().casefold()
     aliases = {"中文": "zh-CN", "zh": "zh-CN", "zh-cn": "zh-CN", "英文": "en-US", "english": "en-US", "en": "en-US", "en-us": "en-US"}
-    if normalized.casefold() in {key.casefold() for key in aliases}:
-        return aliases[next(key for key in aliases if key.casefold() == normalized.casefold())]
-    if normalized not in {"zh-CN", "en-US"}:
+    if normalized not in aliases:
         raise ValueError("语言只支持 zh-CN 或 en-US")
-    return normalized
+    return aliases[normalized]
 
 
 def _output_format(value: Any) -> str | None:

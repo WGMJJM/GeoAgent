@@ -10,12 +10,10 @@ from pyproj import CRS
 from app.core.models import Dataset
 from app.gis.crs.validator import require_crs
 from app.gis.errors import GISFailure
-from app.gis.vector.service import VectorService
 
 
 class CRSService:
-    def __init__(self, vector_service: VectorService | None = None, default_crs: str = "EPSG:3857") -> None:
-        self.vector_service = vector_service or VectorService()
+    def __init__(self, default_crs: str = "EPSG:3857") -> None:
         self.default_crs = default_crs
 
     def inspect(self, dataset: Dataset | str | Path) -> dict:
@@ -55,24 +53,6 @@ class CRSService:
         if crs.is_geographic:
             raise GISFailure("DEFAULT_CRS_NOT_PROJECTED", f"默认 CRS 不是投影 CRS：{self.default_crs}")
         return crs.to_string()
-
-    def reproject(
-        self,
-        dataset: Dataset | str | Path,
-        target_crs: str,
-        output_path: str | Path,
-        *,
-        run_id: str | None = None,
-        tool_call_id: str | None = None,
-    ) -> Dataset:
-        source = dataset if isinstance(dataset, Dataset) else None
-        if source is None:
-            from app.gis.dataset.inspector import DatasetInspector
-
-            source = DatasetInspector().inspect(dataset)
-        require_crs(source.crs.authority if source.crs else None)
-        return self.vector_service.reproject(source, target_crs, output_path, run_id=run_id, tool_call_id=tool_call_id)
-
 
 def _describe(crs: CRS) -> dict:
     authority = crs.to_authority()

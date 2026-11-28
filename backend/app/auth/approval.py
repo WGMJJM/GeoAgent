@@ -66,23 +66,16 @@ class ApprovalService:
         return self.store.list_approvals(user_id, status=status, limit=limit)
 
     def approve(self, approval_id: str, *, user_id: str, note: str | None = None, persist: bool = True) -> ApprovalRequest | None:
-        approval = self.get(approval_id, user_id=user_id)
-        if approval is None:
-            return None
-        if approval.status is not ApprovalStatus.PENDING:
-            return approval
-        updated = approval.model_copy(update={"status": ApprovalStatus.APPROVED, "decided_at": utc_now(), "decision_note": note})
-        if persist:
-            self.store.update_approval(updated)
-        return updated
+        return self._decide(approval_id, ApprovalStatus.APPROVED, user_id=user_id, note=note, persist=persist)
 
     def deny(self, approval_id: str, *, user_id: str, note: str | None = None, persist: bool = True) -> ApprovalRequest | None:
+        return self._decide(approval_id, ApprovalStatus.DENIED, user_id=user_id, note=note, persist=persist)
+
+    def _decide(self, approval_id: str, status: ApprovalStatus, *, user_id: str, note: str | None, persist: bool) -> ApprovalRequest | None:
         approval = self.get(approval_id, user_id=user_id)
-        if approval is None:
-            return None
-        if approval.status is not ApprovalStatus.PENDING:
+        if approval is None or approval.status is not ApprovalStatus.PENDING:
             return approval
-        updated = approval.model_copy(update={"status": ApprovalStatus.DENIED, "decided_at": utc_now(), "decision_note": note})
+        updated = approval.model_copy(update={"status": status, "decided_at": utc_now(), "decision_note": note})
         if persist:
             self.store.update_approval(updated)
         return updated

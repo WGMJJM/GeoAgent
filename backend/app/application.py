@@ -65,7 +65,7 @@ class Application:
         self.registry = DatasetRegistry(self.store, self.inspector, system_owned=True)
         self.vectors = VectorService()
         self.rasters = RasterService()
-        self.crs = CRSService(self.vectors, default_crs=self.settings.default_crs)
+        self.crs = CRSService(default_crs=self.settings.default_crs)
         self.renderer = MapRenderer()
         self.dataset_preview = DatasetPreviewService()
         self.python_executor = PythonExecutor(self.workspace, timeout_seconds=self.settings.tool_timeout_seconds)

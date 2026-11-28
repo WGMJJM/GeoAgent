@@ -12,6 +12,7 @@ import bm25s
 
 from app.auth.policy import PermissionPolicy, ToolDiscoveryContext
 from app.core.models import ToolMetadata
+from app.core.search import build_bm25_index
 from app.core.search import tokenize_terms as _tokenize
 
 from .provider import DynamicToolProvider, UnsupportedToolDefinition
@@ -206,9 +207,7 @@ class ToolCatalog:
                 else:
                     names = [name for name, _ in key]
                     corpus = [list(_tokenize(text)) for _, text in key]
-                    retriever = bm25s.BM25(method="lucene")
-                    retriever.index(corpus, show_progress=False)
-                    self._index = names, retriever
+                    self._index = names, build_bm25_index(corpus)
             return self._index
 
     @staticmethod
@@ -221,16 +220,10 @@ class ToolCatalog:
         if not query_terms or index is None:
             return []
         names, retriever = index
-        results = retriever.retrieve(
-            [query_terms],
-            corpus=list(range(len(names))),
-            k=len(names),
-            show_progress=False,
-        )
         ranked = [
-            (float(score), names[int(index)])
-            for index, score in zip(results.documents[0], results.scores[0], strict=True)
-            if float(score) > 0
+            (float(score), name)
+            for name, score in zip(names, retriever.get_scores(query_terms), strict=True)
+            if score > 0
         ]
         ranked.sort(key=lambda item: (-item[0], item[1]))
         return [name for _, name in ranked[:limit]]

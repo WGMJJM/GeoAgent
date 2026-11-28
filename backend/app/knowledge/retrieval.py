@@ -8,11 +8,10 @@ import time
 from collections import OrderedDict, defaultdict
 from threading import RLock
 
-import bm25s
 import httpx
 import numpy as np
 
-from app.core.search import tokenize_terms
+from app.core.search import build_bm25_index, tokenize_terms
 from app.core.tokens import estimate_tokens
 
 from .embeddings import EmbeddingClient
@@ -36,12 +35,8 @@ class KnowledgeService:
         with self._lock:
             if self._snapshot[0] != self.store.revision():
                 revision, chunks = self.store.snapshot()
-                index = None
                 corpus = [list(tokenize_terms(" ".join([item["text"], *item["keywords"]]))) for item in chunks]
-                if any(corpus):
-                    index = bm25s.BM25(method="lucene")
-                    index.index(corpus, show_progress=False)
-                self._snapshot = revision, chunks, index
+                self._snapshot = revision, chunks, build_bm25_index(corpus) if any(corpus) else None
             return self._snapshot
 
     async def search(self, query: str, *, tool_name: str | None = None,
@@ -49,10 +44,12 @@ class KnowledgeService:
         start = time.perf_counter()
         count_tokens = count_tokens or (lambda text: estimate_tokens(text, self.settings.tokenizer_file))
         _, chunks, index = await asyncio.to_thread(self._load)
-        eligible = {i for i, chunk in enumerate(chunks)
-                    if (not tool_name or chunk["tool_name"].casefold() == tool_name.casefold())
-                    and (not product or chunk["product"].casefold() == product.casefold())
-                    and (not version or chunk["version"] == version)}
+        tool_name = tool_name.casefold() if tool_name else None
+        product = product.casefold() if product else None
+        eligible = [i for i, chunk in enumerate(chunks)
+                    if (not tool_name or chunk["tool_name"].casefold() == tool_name)
+                    and (not product or chunk["product"].casefold() == product)
+                    and (not version or chunk["version"] == version)]
         payload = {"mode": "bm25", "matches": [], "notice": "资料仅供参考，不证明操作已执行；无匹配不表示能力不存在。"}
         ranks = []
         terms = list(tokenize_terms(query))
@@ -63,8 +60,7 @@ class KnowledgeService:
         usage = {"requests": 0, "input_tokens": 0, "duration_ms": 0}
         if eligible and self.embeddings.configured:
             key = self.embeddings.key
-            vector_ids = [i for i in sorted(eligible) if chunks[i]["embedding_key"] == key and chunks[i]["vector"] is not None]
-            if len(vector_ids) == len(eligible):
+            if all(chunks[i]["embedding_key"] == key and chunks[i]["vector"] is not None for i in eligible):
                 try:
                     cache_key = (key, query)
                     query_vector = self._query_vectors.get(cache_key)
@@ -76,12 +72,12 @@ class KnowledgeService:
                     else:
                         self._query_vectors.move_to_end(cache_key)
                         usage["cache_hit"] = True
-                    matrix = np.stack([chunks[i]["vector"] for i in vector_ids])
+                    matrix = np.stack([chunks[i]["vector"] for i in eligible])
                     if matrix.shape[1] != query_vector.shape[1]:
                         raise ValueError("嵌入维度变化，需要重新构建索引。")
                     scores = (matrix @ query_vector[0]) / (np.linalg.norm(matrix, axis=1) * np.linalg.norm(query_vector[0]))
-                    ranked = sorted(range(len(vector_ids)), key=lambda i: (-scores[i], chunks[vector_ids[i]]["id"]))
-                    ranks.append([vector_ids[i] for i in ranked[:self.settings.knowledge_vector_candidates]])
+                    ranked = sorted(zip(eligible, scores, strict=True), key=lambda row: (-row[1], chunks[row[0]]["id"]))
+                    ranks.append([i for i, _ in ranked[:self.settings.knowledge_vector_candidates]])
                     payload["mode"] = "hybrid"
                 except (httpx.HTTPError, ValueError, KeyError, TypeError):
                     # 配置错误/网络故障都明确降级；不把异常中的 URL/响应体或凭据发给模型。

@@ -12,7 +12,7 @@ from app.execution.sandbox import WorkspaceManager
 
 
 class ShellExecutor:
-    ALLOWED_COMMANDS = {"gdalinfo", "gdalwarp", "gdal_translate", "ogr2ogr", "ogrinfo", "gdaldem"}
+    ALLOWED_COMMANDS = frozenset({"gdalinfo", "gdalwarp", "gdal_translate", "ogr2ogr", "ogrinfo", "gdaldem"})
 
     def __init__(self, workspace: WorkspaceManager, *, timeout_seconds: int = 120) -> None:
         self.workspace = workspace
@@ -35,7 +35,7 @@ class ShellExecutor:
                 self.workspace.resolve(cleaned)
         before = self.workspace.snapshot()
         completed = run_process(tokens, cwd=self.workspace.root, timeout_seconds=self.timeout_seconds, cancel_event=cancel_event)
-        return ProcessExecutionResult(returncode=completed.returncode, stdout=completed.stdout[-20000:], stderr=completed.stderr[-20000:], created_files=[str(path) for path in self.workspace.discover_new_files(before)])
+        return ProcessExecutionResult.from_completed(completed, [str(path) for path in self.workspace.discover_new_files(before)])
 
 
 def _tokens(command: str) -> list[str]:

@@ -78,4 +78,4 @@ class PythonExecutor:
             script.unlink(missing_ok=True)
             bindings.unlink(missing_ok=True)
         created = [str(path) for path in sorted(output_dir.rglob("*")) if path.is_file()]
-        return ProcessExecutionResult(returncode=completed.returncode, stdout=completed.stdout[-20000:], stderr=completed.stderr[-20000:], created_files=created)
+        return ProcessExecutionResult.from_completed(completed, created)

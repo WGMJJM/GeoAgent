@@ -196,14 +196,6 @@ CREATE TABLE IF NOT EXISTS user_memory_events (
     PRIMARY KEY(user_id, event_id),
     FOREIGN KEY(conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
 );
-CREATE TABLE IF NOT EXISTS planning_sessions (
-    id TEXT PRIMARY KEY,
-    user_id TEXT NOT NULL,
-    conversation_id TEXT NOT NULL,
-    payload_json TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
 CREATE TABLE IF NOT EXISTS approvals (
     id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL,
@@ -224,8 +216,6 @@ CREATE INDEX IF NOT EXISTS idx_messages_conversation ON messages(conversation_id
 CREATE INDEX IF NOT EXISTS idx_runs_updated ON runs(updated_at);
 CREATE INDEX IF NOT EXISTS idx_trace_run ON trace_events(run_id, sequence);
 CREATE INDEX IF NOT EXISTS idx_lineage_output ON dataset_lineage(output_dataset_id);
-CREATE INDEX IF NOT EXISTS idx_planning_sessions_user ON planning_sessions(user_id, updated_at);
-CREATE INDEX IF NOT EXISTS idx_planning_sessions_conversation ON planning_sessions(conversation_id, updated_at);
 CREATE INDEX IF NOT EXISTS idx_approvals_user ON approvals(user_id, updated_at);
 CREATE INDEX IF NOT EXISTS idx_approvals_run ON approvals(source_run_id, status);
 """
@@ -692,7 +682,7 @@ class StateStore:
         return (json.loads(row[0]), json.loads(row[1])) if row else ([], [])
 
     def delete_conversation(self, conversation_id: str, *, user_id: str | None = None) -> bool:
-        with self._connect() as db:
+        with self.transaction() as db:
             query = "SELECT id FROM conversations WHERE id=?"
             args: tuple[str, ...] = (conversation_id,)
             if user_id is not None:
@@ -701,43 +691,46 @@ class StateStore:
             if db.execute(query, args).fetchone() is None:
                 return False
 
-            legacy_memory_table = db.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='working_memories'"
-            ).fetchone() is not None
             run_ids, task_ids = self._conversation_run_and_task_ids(db, conversation_id)
-            self._preserve_user_resources(db, run_ids)
-            if run_ids:
-                placeholders = ",".join("?" for _ in run_ids)
-                run_args = tuple(run_ids)
-                db.execute(f"DELETE FROM trace_events WHERE run_id IN ({placeholders})", run_args)
-                db.execute(f"DELETE FROM checkpoints WHERE run_id IN ({placeholders})", run_args)
-                db.execute(f"DELETE FROM tool_calls WHERE run_id IN ({placeholders})", run_args)
-                db.execute(f"DELETE FROM dataset_lineage WHERE run_id IN ({placeholders})", run_args)
-                db.execute(
-                    f"DELETE FROM approvals WHERE source_run_id IN ({placeholders}) "
-                    f"OR json_extract(payload_json, '$.continuation_run_id') IN ({placeholders})",
-                    (*run_args, *run_args),
-                )
-                db.execute(f"DELETE FROM runs WHERE id IN ({placeholders})", run_args)
+            self._delete_run_records(db, run_ids)
             db.execute("DELETE FROM approvals WHERE json_extract(payload_json, '$.conversation_id')=?", (conversation_id,))
             if _has_message_fts(db):
                 db.execute("DELETE FROM messages_fts WHERE conversation_id=?", (conversation_id,))
             db.execute("DELETE FROM messages WHERE conversation_id=?", (conversation_id,))
             db.execute("DELETE FROM conversation_memories WHERE conversation_id=?", (conversation_id,))
             db.execute("DELETE FROM conversation_tool_states WHERE conversation_id=?", (conversation_id,))
-            db.execute("DELETE FROM planning_sessions WHERE conversation_id=?", (conversation_id,))
-            if legacy_memory_table:
+            if _table_exists(db, "planning_sessions"):
+                db.execute("DELETE FROM planning_sessions WHERE conversation_id=?", (conversation_id,))
+            if _table_exists(db, "working_memories"):
                 db.execute("DELETE FROM working_memories WHERE conversation_id=?", (conversation_id,))
-            if task_ids:
-                placeholders = ",".join("?" for _ in task_ids)
-                task_args = tuple(task_ids)
-                db.execute(f"DELETE FROM subtasks WHERE task_id IN ({placeholders})", task_args)
-                if legacy_memory_table:
-                    db.execute(f"DELETE FROM working_memories WHERE task_id IN ({placeholders})", task_args)
-                db.execute(f"DELETE FROM tasks WHERE id IN ({placeholders})", task_args)
-            cursor = db.execute("DELETE FROM conversations WHERE id=?", (conversation_id,))
-            db.commit()
-        return cursor.rowcount > 0
+            self._delete_task_records(db, task_ids)
+            return db.execute("DELETE FROM conversations WHERE id=?", (conversation_id,)).rowcount > 0
+
+    @staticmethod
+    def _delete_run_records(db: sqlite3.Connection, run_ids: list[str]) -> None:
+        if not run_ids:
+            return
+        marks = ",".join("?" for _ in run_ids)
+        # Keep user resources and their files. Only detach the run recorded in their payload.
+        db.execute(f"UPDATE datasets SET created_by_run_id=NULL, payload_json=json_set(payload_json, '$.created_by_run_id', NULL) "
+                   f"WHERE json_extract(payload_json, '$.created_by_run_id') IN ({marks})", run_ids)
+        db.execute(f"UPDATE artifacts SET run_id=NULL, payload_json=json_set(payload_json, '$.run_id', NULL) "
+                   f"WHERE json_extract(payload_json, '$.run_id') IN ({marks})", run_ids)
+        for table in ("trace_events", "checkpoints", "tool_calls", "dataset_lineage"):
+            db.execute(f"DELETE FROM {table} WHERE run_id IN ({marks})", run_ids)
+        db.execute(f"DELETE FROM approvals WHERE source_run_id IN ({marks}) "
+                   f"OR json_extract(payload_json, '$.continuation_run_id') IN ({marks})", run_ids + run_ids)
+        db.execute(f"DELETE FROM runs WHERE id IN ({marks})", run_ids)
+
+    @staticmethod
+    def _delete_task_records(db: sqlite3.Connection, task_ids: list[str]) -> None:
+        if not task_ids:
+            return
+        marks = ",".join("?" for _ in task_ids)
+        db.execute(f"DELETE FROM subtasks WHERE task_id IN ({marks})", task_ids)
+        if _table_exists(db, "working_memories"):
+            db.execute(f"DELETE FROM working_memories WHERE task_id IN ({marks})", task_ids)
+        db.execute(f"DELETE FROM tasks WHERE id IN ({marks})", task_ids)
 
     def _conversation_run_and_task_ids(self, db: sqlite3.Connection, conversation_id: str) -> tuple[list[str], list[str]]:
         run_ids = {
@@ -777,23 +770,6 @@ class StateStore:
                 ).fetchall()
             )
         return list(run_ids), list(task_ids)
-
-    def _preserve_user_resources(self, db: sqlite3.Connection, run_ids: list[str]) -> None:
-        """删除会话事实前解除其派生资源的 Run 引用，不触碰实体文件。"""
-
-        if not run_ids:
-            return
-        run_id_set = set(run_ids)
-        for row in db.execute("SELECT id,payload_json FROM datasets").fetchall():
-            dataset = self._model(Dataset, row[1])
-            if dataset.created_by_run_id in run_id_set:
-                preserved = dataset.model_copy(update={"created_by_run_id": None})
-                db.execute("UPDATE datasets SET created_by_run_id=NULL, payload_json=? WHERE id=?", (preserved.model_dump_json(), row[0]))
-        for row in db.execute("SELECT id,payload_json FROM artifacts").fetchall():
-            artifact = self._model(Artifact, row[1])
-            if artifact.run_id in run_id_set:
-                preserved = artifact.model_copy(update={"run_id": None})
-                db.execute("UPDATE artifacts SET run_id=NULL, payload_json=? WHERE id=?", (preserved.model_dump_json(), row[0]))
 
     def save_conversation_memory(self, memory: ConversationMemory) -> None:
         """写结构化记忆时保留并发产生的摘要游标与摘要内容。"""
@@ -1341,33 +1317,17 @@ class StateStore:
     def delete_runs(self, run_ids: list[str]) -> list[str]:
         deleted: list[str] = []
         task_ids: set[str] = set()
-        with self._connect() as db:
-            legacy_memory_table = db.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='working_memories'"
-            ).fetchone() is not None
+        with self.transaction() as db:
             for run_id in dict.fromkeys(run_ids):
-                row = db.execute("SELECT payload_json FROM runs WHERE id=?", (run_id,)).fetchone()
+                row = db.execute("SELECT json_extract(payload_json, '$.task_id') FROM runs WHERE id=?", (run_id,)).fetchone()
                 if row is None:
                     continue
-                run = self._model(Run, row[0])
-                self._preserve_user_resources(db, [run_id])
-                db.execute("DELETE FROM trace_events WHERE run_id=?", (run_id,))
-                db.execute("DELETE FROM checkpoints WHERE run_id=?", (run_id,))
-                db.execute("DELETE FROM tool_calls WHERE run_id=?", (run_id,))
-                db.execute("DELETE FROM dataset_lineage WHERE run_id=?", (run_id,))
-                db.execute("DELETE FROM approvals WHERE source_run_id=? OR json_extract(payload_json, '$.continuation_run_id')=?", (run_id, run_id))
-                if run.task_id:
-                    task_ids.add(run.task_id)
-                db.execute("DELETE FROM runs WHERE id=?", (run_id,))
+                if row[0]:
+                    task_ids.add(row[0])
                 deleted.append(run_id)
-            for task_id in task_ids:
-                remaining = db.execute("SELECT 1 FROM runs WHERE task_id=? LIMIT 1", (task_id,)).fetchone()
-                if remaining is None:
-                    db.execute("DELETE FROM subtasks WHERE task_id=?", (task_id,))
-                    if legacy_memory_table:
-                        db.execute("DELETE FROM working_memories WHERE task_id=?", (task_id,))
-                    db.execute("DELETE FROM tasks WHERE id=?", (task_id,))
-            db.commit()
+            self._delete_run_records(db, deleted)
+            self._delete_task_records(db, [task_id for task_id in task_ids
+                                          if db.execute("SELECT 1 FROM runs WHERE task_id=? LIMIT 1", (task_id,)).fetchone() is None])
         return deleted
 
     def save_approval(self, approval: ApprovalRequest) -> None:
@@ -1824,7 +1784,11 @@ def _tool_execution_status(result: ToolResult) -> ToolExecutionStatus:
     return ToolExecutionStatus.FAILED
 
 def _has_message_fts(db: sqlite3.Connection) -> bool:
-    return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages_fts'").fetchone() is not None
+    return _table_exists(db, "messages_fts")
+
+
+def _table_exists(db: sqlite3.Connection, name: str) -> bool:
+    return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
 
 
 def _trigram_terms(text: str, *, limit: int = 48) -> list[str]:

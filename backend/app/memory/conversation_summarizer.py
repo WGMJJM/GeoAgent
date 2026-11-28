@@ -532,9 +532,8 @@ def _completed_interactions(
             current.append(message)
         else:
             return segments
-    if current:
-        if _interaction_completed(current, runs_by_id):
-            segments.append(current)
+    if current and _interaction_completed(current, runs_by_id):
+        segments.append(current)
     return segments
 
 

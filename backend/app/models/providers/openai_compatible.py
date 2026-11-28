@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import copy
-import re
 
 from app.models.adapter import ModelRequest, ModelResponse, ModelStreamChunk
 from app.models.config import ModelConfig
 
-from .common import OpenAIAdapter
-
-_PROVIDER_TOOL_NAME = re.compile(r"^[a-zA-Z0-9_-]+$")
+from .common import (
+    OpenAIAdapter,
+    alias_tools,
+    capability,
+    provider_tool_name,
+    reasoning_effort,
+    restore_tool_names,
+)
 
 
 class OpenAICompatibleAdapter(OpenAIAdapter):
@@ -21,33 +25,21 @@ class OpenAICompatibleAdapter(OpenAIAdapter):
         super().__init__(config)
 
     async def complete(self, request: ModelRequest) -> ModelResponse:
-        reasoning_effort = _reasoning_effort(self.config, request)
-        tools, name_to_alias, alias_to_name = _provider_tools(request.tools)
+        kwargs, alias_to_name = _chat_request(self, request)
         timeout = request.timeout_seconds if request.timeout_seconds is not None else self.config.timeout_seconds
         async with asyncio.timeout(timeout):
-            response = await self.client.chat.completions.create(
-                model=self.config.model,
-                messages=_provider_messages(request.messages, name_to_alias),
-                tools=tools or None if _capability(self, "supports_tools", True) else None,
-                response_format=request.response_format if _capability(self, "supports_json_object", True) or _capability(self, "supports_json_schema", False) else None,
-                temperature=request.temperature if request.temperature is not None else self.config.temperature,
-                max_tokens=request.max_tokens,
-                extra_body=request.extra_body,
-                timeout=timeout,
-                **({"reasoning_effort": reasoning_effort} if reasoning_effort else {}),
-            )
+            response = await self.client.chat.completions.create(**kwargs, timeout=timeout)
         message = response.choices[0].message
-        tool_calls = _restore_tool_names([call.model_dump() for call in (message.tool_calls or [])], alias_to_name)
+        tool_calls = restore_tool_names([call.model_dump() for call in (message.tool_calls or [])], alias_to_name)
         return ModelResponse(content=message.content or "", tool_calls=tool_calls, input_tokens=response.usage.prompt_tokens if response.usage else None, output_tokens=response.usage.completion_tokens if response.usage else None, model=response.model, finish_reason=response.choices[0].finish_reason)
 
     async def stream(self, request: ModelRequest):
-        if not _capability(self, "supports_stream", True):
+        if not capability(self, "supports_stream", True):
             async for chunk in super().stream(request):
                 yield chunk
             return
         tool_calls: dict[int, dict] = {}
-        reasoning_effort = _reasoning_effort(self.config, request)
-        tools, name_to_alias, alias_to_name = _provider_tools(request.tools)
+        kwargs, alias_to_name = _chat_request(self, request)
         model = None
         input_tokens = None
         output_tokens = None
@@ -55,17 +47,10 @@ class OpenAICompatibleAdapter(OpenAIAdapter):
         timeout = request.timeout_seconds if request.timeout_seconds is not None else self.config.timeout_seconds
         async with asyncio.timeout(timeout):
             stream = await self.client.chat.completions.create(
-                model=self.config.model,
-                messages=_provider_messages(request.messages, name_to_alias),
-                tools=tools or None if _capability(self, "supports_tools", True) else None,
-                response_format=request.response_format if _capability(self, "supports_json_object", True) or _capability(self, "supports_json_schema", False) else None,
-                temperature=request.temperature if request.temperature is not None else self.config.temperature,
-                max_tokens=request.max_tokens,
-                extra_body=request.extra_body,
+                **kwargs,
                 stream=True,
                 stream_options={"include_usage": True},
                 timeout=timeout,
-                **({"reasoning_effort": reasoning_effort} if reasoning_effort else {}),
             )
             try:
                 async for chunk in stream:
@@ -102,7 +87,7 @@ class OpenAICompatibleAdapter(OpenAIAdapter):
         # 某些兼容服务没有发送 finish_reason，但正常关闭了流；仍然给上层
         # 一个明确 terminal chunk，兼容旧服务，同时不会把“正文已到齐”当作结束。
         yield ModelStreamChunk(
-            tool_calls=_restore_tool_names([tool_calls[index] for index in sorted(tool_calls)], alias_to_name),
+            tool_calls=restore_tool_names([tool_calls[index] for index in sorted(tool_calls)], alias_to_name),
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             model=model,
@@ -110,39 +95,22 @@ class OpenAICompatibleAdapter(OpenAIAdapter):
             done=True,
         )
 
-def _capability(adapter: OpenAICompatibleAdapter, name: str, default: bool) -> bool:
-    if name in getattr(adapter, "__dict__", {}):
-        return bool(adapter.__dict__[name])
-    config = getattr(adapter, "config", None)
-    return bool(getattr(config, name, default))
-
-
-def _reasoning_effort(config: ModelConfig, request: ModelRequest):
-    effort = request.reasoning_effort or config.default_reasoning_effort
-    if effort and effort not in config.reasoning_efforts:
-        raise ValueError(f"模型 {config.model} 不支持思考程度 {effort}")
-    return effort
-
-
-def _provider_tools(tools: list[dict]) -> tuple[list[dict], dict[str, str], dict[str, str]]:
-    """把内部命名空间转换为 OpenAI 兼容接口普遍接受的函数名。"""
-
-    provider_tools = copy.deepcopy(tools)
-    name_to_alias: dict[str, str] = {}
-    alias_to_name: dict[str, str] = {}
-    for tool in provider_tools:
-        function = tool.get("function")
-        if not isinstance(function, dict) or not isinstance(function.get("name"), str):
-            continue
-        name = function["name"]
-        alias = _provider_tool_name(name)
-        existing = alias_to_name.get(alias)
-        if existing is not None and existing != name:
-            raise ValueError(f"工具名称映射冲突：{existing} 与 {name}")
-        function["name"] = alias
-        name_to_alias[name] = alias
-        alias_to_name[alias] = name
-    return provider_tools, name_to_alias, alias_to_name
+def _chat_request(adapter: OpenAICompatibleAdapter, request: ModelRequest) -> tuple[dict, dict[str, str]]:
+    config = adapter.config
+    effort = reasoning_effort(config, request)
+    tools, names, aliases = alias_tools(request.tools)
+    options = {
+        "model": config.model,
+        "messages": _provider_messages(request.messages, names),
+        "tools": (tools or None) if capability(adapter, "supports_tools", True) else None,
+        "response_format": request.response_format if capability(adapter, "supports_json_object", True) or capability(adapter, "supports_json_schema", False) else None,
+        "temperature": request.temperature if request.temperature is not None else config.temperature,
+        "max_tokens": request.max_tokens,
+        "extra_body": request.extra_body,
+    }
+    if effort:
+        options["reasoning_effort"] = effort
+    return options, aliases
 
 
 def _provider_messages(messages: list[dict], name_to_alias: dict[str, str]) -> list[dict]:
@@ -153,19 +121,6 @@ def _provider_messages(messages: list[dict], name_to_alias: dict[str, str]) -> l
         for call in message.get("tool_calls") or []:
             function = call.get("function") if isinstance(call, dict) else None
             if isinstance(function, dict) and isinstance(function.get("name"), str):
-                function["name"] = name_to_alias.get(function["name"], _provider_tool_name(function["name"]))
+                name = function["name"]
+                function["name"] = name_to_alias.get(name) or provider_tool_name(name)
     return provider_messages
-
-
-def _restore_tool_names(tool_calls: list[dict], alias_to_name: dict[str, str]) -> list[dict]:
-    """模型响应离开适配层前恢复 GeoAgent 的内部工具名称。"""
-
-    for call in tool_calls:
-        function = call.get("function") if isinstance(call, dict) else None
-        if isinstance(function, dict) and function.get("name") in alias_to_name:
-            function["name"] = alias_to_name[function["name"]]
-    return tool_calls
-
-
-def _provider_tool_name(name: str) -> str:
-    return name if _PROVIDER_TOOL_NAME.fullmatch(name) else re.sub(r"[^a-zA-Z0-9_-]", "__", name)

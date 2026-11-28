@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import { createPortal } from "react-dom";
 import { api, DatasetPreview } from "../api";
 import { Icon } from "./Icon";
+import { ModalDialog } from "./ModalDialog";
 import "./MapViewer.css";
 
 type Position = [number, number];
@@ -65,16 +65,9 @@ export function DatasetPreviewButton({ datasetId, title, children, className }: 
 }
 
 function PreviewDialog({ datasetId, title = "数据集", preview: initial, onClose }: ViewerProps & { preview?: DatasetPreview; onClose: () => void }) {
-  const dialog = useRef<HTMLDialogElement>(null);
   const [encoding, setEncoding] = useState("");
   const { preview, error, supportsEncoding } = usePreview(datasetId, true, initial, encoding);
-  useEffect(() => {
-    const element = dialog.current!;
-    const trigger = document.activeElement as HTMLElement | null;
-    element.showModal();
-    return () => { element.close(); trigger?.focus(); };
-  }, []);
-  return createPortal(<dialog className={`preview-dialog ${preview?.kind === "VECTOR" || supportsEncoding ? "preview-dialog-vector" : ""}`} ref={dialog} aria-label={`${title}预览`} onCancel={onClose} onClick={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+  return <ModalDialog className={`preview-dialog ${preview?.kind === "VECTOR" || supportsEncoding ? "preview-dialog-vector" : ""}`} label={`${title}预览`} onClose={onClose}>
     <div className="preview-dialog-content">
       <header><div><b>{title}</b><small>只读数据预览</small></div><button type="button" className="preview-control" aria-label="关闭预览" onClick={onClose}><Icon name="close" /></button></header>
       {supportsEncoding && <div className="preview-encoding">
@@ -85,7 +78,7 @@ function PreviewDialog({ datasetId, title = "数据集", preview: initial, onClo
       </div>}
       {preview ? <PreviewContent preview={preview} title={title} interactive /> : <p className="preview-message" role={error ? "alert" : "status"}>{error ? `预览失败：${error}${supportsEncoding ? "。请切换文字编码重试。" : ""}` : "正在加载预览…"}</p>}
     </div>
-  </dialog>, document.body);
+  </ModalDialog>;
 }
 
 function PreviewContent({ preview, title, interactive = false, compact = false }: { preview: DatasetPreview; title: string; interactive?: boolean; compact?: boolean }) {

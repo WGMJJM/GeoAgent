@@ -26,10 +26,3 @@ def write_demo_data(root: Path) -> dict[str, Path]:
         destination.write(data, 1)
     return {"roads": roads_path, "population": population_path, "dem": dem_path}
 
-
-def seed_demo(application) -> dict[str, str]:
-    return {
-        name: application.register_dataset(path, name=name).id
-        for name, path in write_demo_data(application.workspace.input_dir).items()
-    }
-

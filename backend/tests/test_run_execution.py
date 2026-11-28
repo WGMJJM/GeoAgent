@@ -13,6 +13,10 @@ from app.agent.tasks import TASK_FEEDBACK_PREFIX
 from app.api.app import create_app
 from app.core.models import (
     AgentRequest,
+    Artifact,
+    ArtifactKind,
+    Dataset,
+    DatasetKind,
     Run,
     RunStatus,
     TaskStatus,
@@ -357,3 +361,41 @@ def test_delegated_execution_preserves_child_checkpoint_and_parent_archive(sessi
     assert app.store.get_task(parent.task_id).status is TaskStatus.SUCCEEDED
     assert app.store.latest_checkpoint(child.id) is not None
     assert app.store.latest_checkpoint(parent.id) is not None
+
+
+@pytest.mark.parametrize("delete_conversation", [False, True])
+def test_deletion_cleans_run_records_but_preserves_files(session, tmp_path, delete_conversation):
+    app, client, _ = session
+    app.model_adapter = Sequence(ModelResponse(content=ANSWER_PREFIX + "done"))
+    run = client.post("/api/v1/messages", json={"message": "Produce output."}).json()["run"]
+    run_id, task_id, conversation_id = run["id"], run["task_id"], run["conversation_id"]
+    user_id = app.store.user_id_for_run(run_id)
+    path = tmp_path / "result.csv"
+    path.write_text("count\n42\n", encoding="utf-8")
+    dataset = Dataset(name="result", kind=DatasetKind.TABLE, path=str(path), format="csv",
+                      created_by_run_id=run_id, owner_user_id=user_id, metadata={"rows": 1})
+    artifact = Artifact(name="result", kind=ArtifactKind.TABLE, path=str(path), dataset_id=dataset.id,
+                        run_id=run_id, owner_user_id=user_id)
+    app.store.save_dataset(dataset)
+    app.store.save_artifact(artifact)
+    # An older database may still contain retired planning and working-memory tables.
+    with app.store.transaction() as db:
+        assert db.execute("SELECT 1 FROM sqlite_master WHERE name='planning_sessions'").fetchone() is None
+        db.execute("CREATE TABLE planning_sessions (conversation_id TEXT)")
+        db.execute("INSERT INTO planning_sessions VALUES (?)", (conversation_id,))
+        db.execute("CREATE TABLE working_memories (task_id TEXT, conversation_id TEXT)")
+        db.execute("INSERT INTO working_memories VALUES (?,?)", (task_id, conversation_id))
+    if delete_conversation:
+        response = client.delete(f"/api/v1/conversations/{conversation_id}")
+    else:
+        response = client.request("DELETE", "/api/v1/runs", json={"run_ids": [run_id, run_id]})
+        assert response.json()["deleted"] == [run_id]
+    assert response.is_success, response.text
+    assert app.store.get_run(run_id) is None and app.store.get_task(task_id) is None
+    assert not app.store.list_events(run_id) and app.store.latest_checkpoint(run_id) is None
+    assert app.store.get_dataset_for_user(dataset.id, user_id) == dataset.model_copy(update={"created_by_run_id": None})
+    assert app.store.get_artifact_for_user(artifact.id, user_id) == artifact.model_copy(update={"run_id": None})
+    assert path.read_text(encoding="utf-8") == "count\n42\n"
+    with app.store.transaction() as db:
+        assert db.execute("SELECT COUNT(*) FROM planning_sessions").fetchone()[0] == int(not delete_conversation)
+        assert db.execute("SELECT COUNT(*) FROM working_memories").fetchone()[0] == 0

@@ -1,9 +1,9 @@
-import { useEffect, useRef, useState } from "react";
-import { createPortal } from "react-dom";
+import { useState } from "react";
 import { api, Dataset } from "../api";
 import { formatLabel, kindLabel } from "../labels";
 import { LineagePanel } from "./LineagePanel";
 import { MapViewer } from "./MapViewer";
+import { ModalDialog } from "./ModalDialog";
 import "./DatasetActions.css";
 
 export function DatasetActions({ dataset, selected = false, onUse, onRemove }: { dataset: Dataset; selected?: boolean; onUse?: (id: string) => void; onRemove?: (id: string) => void }) {
@@ -17,18 +17,11 @@ export function DatasetActions({ dataset, selected = false, onUse, onRemove }: {
 }
 
 function DatasetProperties({ dataset, onClose }: { dataset: Dataset; onClose: () => void }) {
-  const dialog = useRef<HTMLDialogElement>(null);
   const fields = Object.entries(dataset.schema?.fields ?? {});
   const isVector = dataset.kind === "VECTOR";
   const isRaster = dataset.kind === "RASTER";
   const isImage = dataset.kind === "IMAGE";
-  useEffect(() => {
-    const element = dialog.current!;
-    const trigger = document.activeElement as HTMLElement | null;
-    element.showModal();
-    return () => { element.close(); trigger?.focus(); };
-  }, []);
-  return createPortal(<dialog className="dataset-properties-dialog dataset-modal-card" ref={dialog} aria-label="数据集属性" onCancel={onClose} onClick={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+  return <ModalDialog className="dataset-properties-dialog dataset-modal-card" label="数据集属性" onClose={onClose}>
     <div>
       <div className="dataset-modal-head"><div><span className="eyebrow">数据集属性</span><h2>{dataset.name}</h2></div><button type="button" className="modal-close" onClick={onClose}>关闭属性</button></div>
       <div className="dataset-preview-layout"><div>
@@ -72,7 +65,7 @@ function DatasetProperties({ dataset, onClose }: { dataset: Dataset; onClose: ()
         </details>
       </div><div><MapViewer datasetId={dataset.id} title={dataset.name} /><details className="technical-details"><summary>数据来源与处理参数</summary><LineagePanel datasetId={dataset.id} datasetNames={{ [dataset.id]: dataset.name }} /></details></div></div>
     </div>
-  </dialog>, document.body);
+  </ModalDialog>;
 }
 
 function Property({ label, value }: { label: string; value: string }) {

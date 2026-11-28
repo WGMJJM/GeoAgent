@@ -7,14 +7,15 @@ from typing import Any
 
 from app.models.adapter import ModelRequest, ModelResponse, ModelStreamChunk
 from app.models.config import ModelConfig
-from app.models.providers.openai_compatible import (
-    _capability,
-    _provider_tool_name,
-    _reasoning_effort,
-    _restore_tool_names,
-)
 
-from .common import OpenAIAdapter
+from .common import (
+    OpenAIAdapter,
+    alias_tools,
+    capability,
+    provider_tool_name,
+    reasoning_effort,
+    restore_tool_names,
+)
 
 
 class OpenAIResponsesAdapter(OpenAIAdapter):
@@ -33,13 +34,12 @@ class OpenAIResponsesAdapter(OpenAIAdapter):
         return _model_response(response, alias_to_name)
 
     async def stream(self, request: ModelRequest):
-        if not _capability(self, "supports_stream", True):
+        if not capability(self, "supports_stream", True):
             async for chunk in super().stream(request):
                 yield chunk
             return
 
         kwargs, alias_to_name = _response_request(self, request)
-        stream = None
         pending_calls: dict[int, dict[str, Any]] = {}
         terminal_sent = False
         timeout = request.timeout_seconds if request.timeout_seconds is not None else self.config.timeout_seconds
@@ -78,13 +78,13 @@ class OpenAIResponsesAdapter(OpenAIAdapter):
 
         if not terminal_sent:
             yield ModelStreamChunk(
-                tool_calls=_restore_tool_names([pending_calls[index] for index in sorted(pending_calls)], alias_to_name),
+                tool_calls=restore_tool_names([pending_calls[index] for index in sorted(pending_calls)], alias_to_name),
                 done=True,
             )
 
 def _response_request(adapter: OpenAIResponsesAdapter, request: ModelRequest) -> tuple[dict[str, Any], dict[str, str]]:
     tools, name_to_alias, alias_to_name = _response_tools(request.tools)
-    effort = _reasoning_effort(adapter.config, request)
+    effort = reasoning_effort(adapter.config, request)
     kwargs: dict[str, Any] = {
         "model": adapter.config.model,
         "input": _response_input(request.messages, name_to_alias),
@@ -92,11 +92,11 @@ def _response_request(adapter: OpenAIResponsesAdapter, request: ModelRequest) ->
     }
     if request.extra_body is not None:
         kwargs["extra_body"] = request.extra_body
-    if tools and _capability(adapter, "supports_tools", True):
+    if tools and capability(adapter, "supports_tools", True):
         kwargs["tools"] = tools
     if request.response_format and (
-        _capability(adapter, "supports_json_object", True)
-        or _capability(adapter, "supports_json_schema", False)
+        capability(adapter, "supports_json_object", True)
+        or capability(adapter, "supports_json_schema", False)
     ):
         kwargs["text"] = {"format": request.response_format}
     if effort:
@@ -107,28 +107,20 @@ def _response_request(adapter: OpenAIResponsesAdapter, request: ModelRequest) ->
 
 
 def _response_tools(tools: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, str], dict[str, str]]:
+    tools, names, aliases = alias_tools(tools)
     converted: list[dict[str, Any]] = []
-    name_to_alias: dict[str, str] = {}
-    alias_to_name: dict[str, str] = {}
     for tool in tools:
         function = tool.get("function")
         if not isinstance(function, dict) or not isinstance(function.get("name"), str):
             continue
-        name = function["name"]
-        alias = _provider_tool_name(name)
-        existing = alias_to_name.get(alias)
-        if existing is not None and existing != name:
-            raise ValueError(f"工具名称映射冲突：{existing} 与 {name}")
-        name_to_alias[name] = alias
-        alias_to_name[alias] = name
         converted.append({
             "type": "function",
-            "name": alias,
+            "name": function["name"],
             "description": function.get("description"),
             "parameters": function.get("parameters", {}),
             "strict": function.get("strict"),
         })
-    return converted, name_to_alias, alias_to_name
+    return converted, names, aliases
 
 
 def _response_input(messages: list[dict[str, Any]], name_to_alias: dict[str, str]) -> list[dict[str, Any]]:
@@ -152,7 +144,7 @@ def _response_input(messages: list[dict[str, Any]], name_to_alias: dict[str, str
                 converted.append({
                     "type": "function_call",
                     "call_id": call.get("id", ""),
-                    "name": name_to_alias.get(name, _provider_tool_name(name)),
+                    "name": name_to_alias.get(name) or provider_tool_name(name),
                     "arguments": function.get("arguments", ""),
                 })
     return converted
@@ -167,7 +159,7 @@ def _model_response(response: Any, alias_to_name: dict[str, str], *, content: st
     usage = getattr(response, "usage", None)
     return ModelResponse(
         content=getattr(response, "output_text", "") if content is None else content,
-        tool_calls=_restore_tool_names(tool_calls, alias_to_name),
+        tool_calls=restore_tool_names(tool_calls, alias_to_name),
         input_tokens=getattr(usage, "input_tokens", None),
         output_tokens=getattr(usage, "output_tokens", None),
         model=getattr(response, "model", None),

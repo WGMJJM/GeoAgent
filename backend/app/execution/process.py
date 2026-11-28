@@ -16,6 +16,11 @@ class ProcessExecutionResult(BaseModel):
     stderr: str = ""
     created_files: list[str] = Field(default_factory=list)
 
+    @classmethod
+    def from_completed(cls, process: subprocess.CompletedProcess[str], created_files: list[str]) -> ProcessExecutionResult:
+        return cls(returncode=process.returncode, stdout=process.stdout[-20000:],
+                   stderr=process.stderr[-20000:], created_files=created_files)
+
 
 class ProcessCancelled(Exception):
     """子进程因所属 Run 被取消而停止。"""

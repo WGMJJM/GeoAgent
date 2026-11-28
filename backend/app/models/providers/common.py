@@ -1,12 +1,60 @@
 """OpenAI SDK 连接生命周期与本地计数，供两种传输协议复用。"""
 
+from __future__ import annotations
+
+import copy
+import re
 import ssl
 
 from openai import AsyncOpenAI, DefaultAsyncHttpxClient
 
 from app.core.tokens import estimate_tokens
-from app.models.adapter import ModelAdapter
+from app.models.adapter import ModelAdapter, ModelRequest
 from app.models.config import ModelConfig
+
+_INVALID_TOOL_NAME_CHAR = re.compile(r"[^a-zA-Z0-9_-]")
+
+
+def provider_tool_name(name: str) -> str:
+    return _INVALID_TOOL_NAME_CHAR.sub("__", name)
+
+
+def alias_tools(tools: list[dict]) -> tuple[list[dict], dict[str, str], dict[str, str]]:
+    """Alias function names without modifying the request or its nested schemas."""
+    converted = copy.deepcopy(tools)
+    names: dict[str, str] = {}
+    aliases: dict[str, str] = {}
+    for tool in converted:
+        function = tool.get("function")
+        if not isinstance(function, dict) or not isinstance(name := function.get("name"), str):
+            continue
+        alias = provider_tool_name(name)
+        if alias in aliases and aliases[alias] != name:
+            raise ValueError(f"工具名称映射冲突：{aliases[alias]} 与 {name}")
+        function["name"] = names[name] = alias
+        aliases[alias] = name
+    return converted, names, aliases
+
+
+def restore_tool_names(tool_calls: list[dict], alias_to_name: dict[str, str]) -> list[dict]:
+    for call in tool_calls:
+        function = call.get("function") if isinstance(call, dict) else None
+        if isinstance(function, dict) and function.get("name") in alias_to_name:
+            function["name"] = alias_to_name[function["name"]]
+    return tool_calls
+
+
+def reasoning_effort(config: ModelConfig, request: ModelRequest):
+    effort = request.reasoning_effort or config.default_reasoning_effort
+    if effort and effort not in config.reasoning_efforts:
+        raise ValueError(f"模型 {config.model} 不支持思考程度 {effort}")
+    return effort
+
+
+def capability(adapter: OpenAIAdapter, name: str, default: bool) -> bool:
+    if name in adapter.__dict__:
+        return bool(adapter.__dict__[name])
+    return bool(getattr(getattr(adapter, "config", None), name, default))
 
 
 class OpenAIAdapter(ModelAdapter):

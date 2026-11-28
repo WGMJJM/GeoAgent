@@ -334,17 +334,8 @@ class AgentLoop:
             if isinstance(continuation, dict) and continuation.get("type") == "user_input":
                 save_checkpoint("waiting_approval")
                 first = pending_approvals[0]
-                return await self._finish(
-                    run,
-                    request=request,
-                    result=AgentResult(
-                        agent_id=run.agent_id,
-                        status=AgentResultStatus.BLOCKED,
-                        summary=f"已记录补充信息；工具 {first.get('tool_name', '')} 仍在等待审批。",
-                        error="APPROVAL_REQUIRED",
-                        needs_input={"approval_id": first.get("approval_id"), "tool": first.get("tool_name")},
-                        trace_id=run.id,
-                    ),
+                return await self._wait_for_approval(
+                    run, request, first, f"已记录补充信息；工具 {first.get('tool_name', '')} 仍在等待审批。",
                 )
             resumed = await self._resume_approval(
                 request,
@@ -939,17 +930,8 @@ class AgentLoop:
                     return await self._wait_for_user(current, request, ask_question)
                 if pending_approvals:
                     first = pending_approvals[0]
-                    return await self._finish(
-                        current,
-                        request=request,
-                        result=AgentResult(
-                            agent_id=current.agent_id,
-                            status=AgentResultStatus.BLOCKED,
-                            summary=f"工具 {first['tool_name']} 等待审批后才能继续。",
-                            error="APPROVAL_REQUIRED",
-                            needs_input={"approval_id": first["approval_id"], "tool": first["tool_name"]},
-                            trace_id=current.id,
-                        ),
+                    return await self._wait_for_approval(
+                        current, request, first, f"工具 {first['tool_name']} 等待审批后才能继续。",
                     )
                 continue
 
@@ -1397,6 +1379,13 @@ class AgentLoop:
             return []
         return [item for item in raw if isinstance(item, dict)]
 
+    async def _wait_for_approval(self, run: Run, request: AgentRequest, approval: dict[str, Any], summary: str) -> AgentResult:
+        return await self._finish(run, request=request, result=AgentResult(
+            agent_id=run.agent_id, status=AgentResultStatus.BLOCKED, summary=summary,
+            error="APPROVAL_REQUIRED", trace_id=run.id,
+            needs_input={"approval_id": approval.get("approval_id"), "tool": approval.get("tool_name")},
+        ))
+
     async def _resume_approval(
         self,
         request: AgentRequest,
@@ -1407,53 +1396,30 @@ class AgentLoop:
         pending_approvals: list[dict[str, Any]],
         continuation: dict[str, object] | None,
     ) -> AgentResult | None:
+        async def mismatch(summary: str) -> AgentResult:
+            return await self._finish(run, request=request, result=AgentResult(
+                agent_id=run.agent_id, status=AgentResultStatus.FAILED, summary=summary,
+                error="APPROVAL_MISMATCH", trace_id=run.id,
+            ))
+
         if not isinstance(continuation, dict) or continuation.get("type") != "approval_result":
             first = pending_approvals[0]
-            return await self._finish(
-                run,
-                request=request,
-                result=AgentResult(
-                    agent_id=run.agent_id,
-                    status=AgentResultStatus.BLOCKED,
-                    summary=f"工具 {first.get('tool_name', '')} 仍在等待审批。",
-                    error="APPROVAL_REQUIRED",
-                    needs_input={"approval_id": first.get("approval_id"), "tool": first.get("tool_name")},
-                    trace_id=run.id,
-                ),
-            )
+            return await self._wait_for_approval(run, request, first, f"工具 {first.get('tool_name', '')} 仍在等待审批。")
 
         approval_id = continuation.get("approval_id")
         index = next((i for i, item in enumerate(pending_approvals) if item.get("approval_id") == approval_id), None)
         if index is None:
-            return await self._finish(
-                run,
-                request=request,
-                result=AgentResult(
-                    agent_id=run.agent_id,
-                    status=AgentResultStatus.FAILED,
-                    summary="审批恢复上下文与当前运行不匹配，工具没有执行。",
-                    error="APPROVAL_MISMATCH",
-                    trace_id=run.id,
-                ),
-            )
+            return await mismatch("审批恢复上下文与当前运行不匹配，工具没有执行。")
         pending = pending_approvals.pop(index)
         if pending.get("run_id") != run.id:
-            return await self._finish(
-                run,
-                request=request,
-                result=AgentResult(agent_id=run.agent_id, status=AgentResultStatus.FAILED, summary="审批绑定的运行不匹配。", error="APPROVAL_MISMATCH", trace_id=run.id),
-            )
+            return await mismatch("审批绑定的运行不匹配。")
 
         call_id = pending.get("call_id")
         provider_call_id = pending.get("provider_call_id")
         name = pending.get("tool_name")
         arguments = pending.get("arguments")
         if not isinstance(call_id, str) or not isinstance(provider_call_id, str) or not isinstance(name, str) or not isinstance(arguments, dict):
-            return await self._finish(
-                run,
-                request=request,
-                result=AgentResult(agent_id=run.agent_id, status=AgentResultStatus.FAILED, summary="审批保存的工具调用数据无效。", error="APPROVAL_MISMATCH", trace_id=run.id),
-            )
+            return await mismatch("审批保存的工具调用数据无效。")
 
         if continuation.get("approved") is True:
             services = self._execution_services(request, run)
@@ -1472,28 +1438,13 @@ class AgentLoop:
             if run.parent_run_id:
                 self.store.save_tool_call(ToolCall(id=call_id, name=name, arguments=arguments, run_id=run.id), result)
         else:
-            return await self._finish(
-                run,
-                request=request,
-                result=AgentResult(agent_id=run.agent_id, status=AgentResultStatus.FAILED, summary="审批结果无效，工具没有执行。", error="APPROVAL_MISMATCH", trace_id=run.id),
-            )
+            return await mismatch("审批结果无效，工具没有执行。")
 
         _replace_tool_observation(messages, provider_call_id, _tool_observation(result))
         if pending_approvals:
             self._save_checkpoint(request, run, messages, cursor_id, "waiting_approval", activated_names, pending_approvals)
             first = pending_approvals[0]
-            return await self._finish(
-                run,
-                request=request,
-                result=AgentResult(
-                    agent_id=run.agent_id,
-                    status=AgentResultStatus.BLOCKED,
-                    summary=f"工具 {first.get('tool_name', '')} 仍在等待审批。",
-                    error="APPROVAL_REQUIRED",
-                    needs_input={"approval_id": first.get("approval_id"), "tool": first.get("tool_name")},
-                    trace_id=run.id,
-                ),
-            )
+            return await self._wait_for_approval(run, request, first, f"工具 {first.get('tool_name', '')} 仍在等待审批。")
         self._save_checkpoint(request, run, messages, cursor_id, "approval_resolved", activated_names, [])
         return None
 
