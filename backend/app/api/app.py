@@ -26,6 +26,7 @@ from app.core.models import (
     AgentRequest,
     ApprovalRequest,
     ApprovalStatus,
+    Dataset,
     ReasoningEffort,
     RunStatus,
     User,
@@ -138,6 +139,12 @@ def create_app(application: Application | None = None) -> FastAPI:
         if not geoagent.store.run_belongs_to_user(run_id, user_id):
             raise HTTPException(status_code=404, detail="run not found")
 
+    def get_user_dataset(dataset_id: str, user_id: str) -> Dataset:
+        dataset = geoagent.registry.get(dataset_id, user_id=user_id)
+        if dataset is None:
+            raise HTTPException(status_code=404, detail="dataset not found")
+        return dataset
+
     def get_approval(approval_id: str, user_id: str, *, pending: bool = False) -> ApprovalRequest:
         approval = geoagent.approvals.get(approval_id, user_id=user_id)
         if approval is None:
@@ -224,6 +231,10 @@ def create_app(application: Application | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return dataset.model_dump(mode="json")
 
+    def register_attachment(path: Path, name: str, user_id: str) -> dict[str, Any]:
+        dataset = geoagent.registry.for_user(user_id).register_path(path, name=name)
+        return {"attachment_id": dataset.id, "dataset": dataset.model_dump(mode="json")}
+
     @api.post("/api/v1/attachments")
     async def upload_attachment(file: UploadFile = File(...), current_user: User = Depends(get_current_user)) -> dict[str, Any]:
         """接收用户文件，保存到当前用户 workspace/input 并立即登记为 Dataset。"""
@@ -231,13 +242,9 @@ def create_app(application: Application | None = None) -> FastAPI:
         try:
             content = await file.read()
             path = geoagent.attachments.accept(filename, content, user_id=current_user.id)
-            dataset = geoagent.registry.for_user(current_user.id).register_path(path, name=Path(filename).stem or path.stem)
+            return register_attachment(path, Path(filename).stem or path.stem, current_user.id)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return {
-            "attachment_id": dataset.id,
-            "dataset": dataset.model_dump(mode="json"),
-        }
 
     @api.post("/api/v1/attachments/shapefile")
     async def upload_shapefile(files: list[UploadFile] = File(...), current_user: User = Depends(get_current_user)) -> dict[str, Any]:
@@ -246,25 +253,18 @@ def create_app(application: Application | None = None) -> FastAPI:
         try:
             bundle = [(file.filename or "", await file.read()) for file in files]
             path = geoagent.attachments.accept_shapefile(bundle, user_id=current_user.id)
-            dataset = geoagent.registry.for_user(current_user.id).register_path(path, name=Path(path).stem)
+            return register_attachment(path, path.stem, current_user.id)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return {
-            "attachment_id": dataset.id,
-            "dataset": dataset.model_dump(mode="json"),
-        }
 
     @api.get("/api/v1/datasets/{dataset_id}/lineage")
     async def dataset_lineage(dataset_id: str, current_user: User = Depends(get_current_user)) -> list[dict[str, Any]]:
-        if geoagent.registry.get(dataset_id, user_id=current_user.id) is None:
-            raise HTTPException(status_code=404, detail="dataset not found")
+        get_user_dataset(dataset_id, current_user.id)
         return geoagent.store.list_lineage(dataset_id)
 
     @api.get("/api/v1/datasets/{dataset_id}/content")
     def dataset_content(dataset_id: str, current_user: User = Depends(get_current_user)):
-        dataset = geoagent.registry.get(dataset_id, user_id=current_user.id)
-        if dataset is None:
-            raise HTTPException(status_code=404, detail="dataset not found")
+        dataset = get_user_dataset(dataset_id, current_user.id)
         workspace = geoagent.workspace.for_user(current_user.id)
         try:
             path = workspace.resolve(dataset.path, allow_missing=False)
@@ -281,9 +281,7 @@ def create_app(application: Application | None = None) -> FastAPI:
 
     @api.get("/api/v1/datasets/{dataset_id}/preview", response_model=DatasetPreview)
     async def dataset_preview(dataset_id: str, current_user: User = Depends(get_current_user), encoding: Literal["utf-8", "gb18030"] | None = None) -> DatasetPreview:
-        dataset = geoagent.registry.get(dataset_id, user_id=current_user.id)
-        if dataset is None:
-            raise HTTPException(status_code=404, detail="dataset not found")
+        dataset = get_user_dataset(dataset_id, current_user.id)
         try:
             return await asyncio.to_thread(
                 geoagent.dataset_preview.preview,

@@ -3,7 +3,7 @@
 from pathlib import Path
 from typing import Any
 
-from app.core.models import Dataset, DatasetKind, new_id
+from app.core.models import Dataset, DatasetKind
 
 
 def derived_dataset(
@@ -17,7 +17,6 @@ def derived_dataset(
 ) -> Dataset:
     target = Path(output_path).expanduser().resolve()
     return Dataset(
-        id=new_id("ds"),
         name=target.stem,
         kind=kind,
         path=str(target),

@@ -44,20 +44,23 @@ const HTTP_TIMEOUT_MS = 15_000;
 const UPLOAD_TIMEOUT_MS = 120_000;
 const STREAM_INACTIVITY_TIMEOUT_MS = 60_000;
 
+async function checkResponse(response: Response, fallback: string) {
+  if (response.ok) return;
+  const body = await response.text();
+  let message = body;
+  try {
+    message = JSON.parse(body).detail ?? body;
+  } catch { /* 非 JSON 错误直接使用响应文本。 */ }
+  throw new ApiError(message || `${fallback}（${response.status}）`, response.status);
+}
+
 async function request<T>(url: string, init?: RequestInit, timeoutMs: number | null = HTTP_TIMEOUT_MS): Promise<T> {
   const controller = new AbortController();
   const timeout = timeoutMs === null ? null : window.setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await fetch(url, { credentials: "include", headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) }, ...init, signal: init?.signal ?? controller.signal });
+    await checkResponse(response, "请求失败");
     const body = await response.text();
-    if (!response.ok) {
-      let message = body;
-      try {
-        const payload = JSON.parse(body) as { detail?: string };
-        message = payload.detail ?? body;
-      } catch { /* 非 JSON 错误直接使用响应文本。 */ }
-      throw new ApiError(message || `请求失败（${response.status}）`, response.status);
-    }
     return (body ? JSON.parse(body) : undefined) as T;
   } finally {
     if (timeout !== null) window.clearTimeout(timeout);
@@ -69,16 +72,8 @@ async function uploadForm(url: string, form: FormData, failureMessage: string): 
   const timeout = window.setTimeout(() => controller.abort(), UPLOAD_TIMEOUT_MS);
   try {
     const response = await fetch(url, { method: "POST", credentials: "include", body: form, signal: controller.signal });
-    const body = await response.text();
-    if (!response.ok) {
-      let message = body;
-      try {
-        const payload = JSON.parse(body) as { detail?: string };
-        message = payload.detail ?? body;
-      } catch { /* 非 JSON 错误直接使用响应文本。 */ }
-      throw new ApiError(message || `${failureMessage}（${response.status}）`, response.status);
-    }
-    const payload = JSON.parse(body) as { dataset: Dataset };
+    await checkResponse(response, failureMessage);
+    const payload = await response.json() as { dataset: Dataset };
     return payload.dataset;
   } finally {
     window.clearTimeout(timeout);
@@ -127,12 +122,7 @@ function streamMessage(message: string, datasetIds: string[], attachmentIds: str
         body: JSON.stringify({ message, conversation_id: conversationId, model_profile: modelProfile || undefined, reasoning_effort: reasoningEffort || undefined, dataset_ids: datasetIds, attachment_ids: attachmentIds, reply_to_run_id: replyToRunId || undefined }),
       });
       touchConnection();
-      if (!response.ok) {
-        const body = await response.text();
-        let detail = body;
-        try { detail = (JSON.parse(body) as { detail?: string }).detail ?? body; } catch { /* 保留非 JSON 错误。 */ }
-        throw new ApiError(detail || `实时请求失败（${response.status}）`, response.status);
-      }
+      await checkResponse(response, "实时请求失败");
       if (response.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase() !== "text/event-stream" || !response.body) {
         throw new Error("GeoAgent 未返回有效的 SSE 响应");
       }

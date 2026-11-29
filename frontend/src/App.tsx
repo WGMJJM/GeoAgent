@@ -373,19 +373,23 @@ export function App() {
     await loadConversation(id);
   };
 
+  const openEmptyConversation = (id: string) => {
+    activateConversation(id);
+    setMessagesForConversation(id, []);
+    setRunView();
+    updateDraft(id, emptyDraft());
+    setSelectedRunId(null);
+    setPendingDeleteId(null);
+  };
+
   const createNewConversation = async () => {
     try {
       const created = await api.createConversation();
       setReplyToRunId(null);
       setConversations((current) => [created, ...current]);
-      activateConversation(created.id);
-      setMessagesForConversation(created.id, []);
-      setRunView();
-      updateDraft(created.id, emptyDraft());
-      setSelectedRunId(null);
+      openEmptyConversation(created.id);
       setView("chat");
       setConversationError(created.id, "");
-      setPendingDeleteId(null);
     } catch (err) {
       setError(errorMessage(err));
     }
@@ -413,12 +417,7 @@ export function App() {
       if (remaining.length === 0) {
         const created = await api.createConversation();
         setConversations([created]);
-        activateConversation(created.id);
-        setMessagesForConversation(created.id, []);
-        setRunView();
-        updateDraft(created.id, emptyDraft());
-        setSelectedRunId(null);
-        setPendingDeleteId(null);
+        openEmptyConversation(created.id);
         return;
       }
       const next = remaining[0];

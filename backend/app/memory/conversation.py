@@ -101,15 +101,8 @@ class ConversationMemoryService:
         if not request.user_id or not self._can_access(request.conversation_id, request.user_id):
             return False
         try:
-            if all_pending:
-                return await self.summarizer.summarize_all_pending(
-                    request.conversation_id,
-                    request.user_id,
-                    adapter,
-                    protected_message_id=message_id,
-                    recent_tokens=recent_tokens,
-                )
-            return await self.summarizer.summarize_pending(
+            summarize = self.summarizer.summarize_all_pending if all_pending else self.summarizer.summarize_pending
+            return await summarize(
                 request.conversation_id,
                 request.user_id,
                 adapter,

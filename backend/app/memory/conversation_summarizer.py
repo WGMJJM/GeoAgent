@@ -288,13 +288,12 @@ class ConversationSummarizer:
 
     def _verified_context(self, messages: list[Message], conversation_id: str, user_id: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         message_text = "\n".join(item.content for item in messages)
-        source_ids = {item.id for item in messages}
+        message_run_ids = {item.run_id for item in messages if item.run_id}
         runs = self.store.list_runs_for_conversation(conversation_id, limit=1000)
         source_runs = {
             run.id: run
             for run in runs
-            if run.id in {item.run_id for item in messages if item.run_id}
-            or run.id in message_text
+            if run.id in message_run_ids or run.id in message_text
         }
         verified_runs = [
             {
@@ -310,6 +309,10 @@ class ConversationSummarizer:
 
         datasets = self.store.list_datasets_for_user(user_id)
         artifacts = self.store.list_artifacts_for_user(user_id)
+        visible_outputs = {
+            "dataset": {dataset.id for dataset in datasets},
+            "artifact": {artifact.id for artifact in artifacts},
+        }
         candidate_resources: dict[tuple[str, str], set[str]] = {}
         for message in messages:
             named_ids = set(message.dataset_ids)
@@ -324,17 +327,14 @@ class ConversationSummarizer:
                     candidate_resources.setdefault(("run", run.id), set()).add(message.id)
                     result = run.metadata.get("result") if isinstance(run.metadata, dict) else None
                     if isinstance(result, dict):
-                        for dataset_id in result.get("datasets", []):
-                            if isinstance(dataset_id, str) and any(item.id == dataset_id for item in datasets):
-                                candidate_resources.setdefault(("dataset", dataset_id), set()).add(message.id)
-                        for artifact_id in result.get("artifacts", []):
-                            if isinstance(artifact_id, str) and any(item.id == artifact_id for item in artifacts):
-                                candidate_resources.setdefault(("artifact", artifact_id), set()).add(message.id)
+                        for kind, ids in visible_outputs.items():
+                            for identifier in result.get(f"{kind}s", []):
+                                if isinstance(identifier, str) and identifier in ids:
+                                    candidate_resources.setdefault((kind, identifier), set()).add(message.id)
 
         verified_resources = [
             {"type": kind, "id": identifier, "source_message_ids": sorted(owners)}
             for (kind, identifier), owners in candidate_resources.items()
-            if owners <= source_ids
         ]
         return verified_runs, verified_resources
 
@@ -454,7 +454,7 @@ def _parse_entries(
             result.append(previous)
             continue
         source_message = messages.get(source_message_id)
-        if not content or source_message is None or not _contains_only_verified_ids(content, verified_ids):
+        if not content or source_message is None or not _known_ids(content).issubset(verified_ids):
             continue
         source_run_id = source_message.run_id
         if source_run_id:
@@ -473,11 +473,6 @@ def _parse_entries(
     return result[-20:]
 
 
-def _contains_only_verified_ids(content: str, verified_ids: set[str]) -> bool:
-    identifiers = re.findall(r"\b(?:ds|dataset|art|artifact|run)[_-][A-Za-z0-9_-]+\b", content, flags=re.IGNORECASE)
-    return all(identifier in verified_ids for identifier in identifiers)
-
-
 def _clean_summary(
     value: Any,
     verified_runs: list[dict[str, Any]],
@@ -488,10 +483,7 @@ def _clean_summary(
     allowed_ids = {item["id"] for item in verified_runs}
     allowed_ids.update(item["id"] for item in verified_resources)
     allowed_ids.update(_known_ids(old_summary))
-    for identifier in re.findall(r"\b(?:ds|dataset|art|artifact|run)[_-][A-Za-z0-9_-]+\b", summary, flags=re.IGNORECASE):
-        if identifier not in allowed_ids:
-            return ""
-    return summary if len(summary) <= SUMMARY_MAX_LENGTH else ""
+    return summary if len(summary) <= SUMMARY_MAX_LENGTH and _known_ids(summary).issubset(allowed_ids) else ""
 
 
 def _stored_result_summary(run) -> str | None:

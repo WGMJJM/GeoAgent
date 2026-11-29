@@ -14,7 +14,7 @@ from PIL import Image
 from pypdf import PdfReader
 from pyproj import CRS
 
-from app.core.models import BoundingBox, CRSInfo, Dataset, DatasetKind, DatasetSchema, new_id
+from app.core.models import BoundingBox, CRSInfo, Dataset, DatasetKind, DatasetSchema
 from app.gis.errors import GISFailure
 
 VECTOR_EXTENSIONS = {".shp", ".gpkg", ".geojson", ".json", ".kml", ".gml", ".zip"}
@@ -23,6 +23,18 @@ TABLE_EXTENSIONS = {".csv", ".tsv", ".parquet", ".jsonl"}
 DOCUMENT_EXTENSIONS = {".txt", ".md", ".pdf", ".doc", ".docx"}
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
 TEXT_PREVIEW_CHARACTERS = 12_000
+
+
+def read_table_rows(path: Path, *, limit: int | None = None) -> pd.DataFrame:
+    """预览按行数截取。登记时文本取前 1000 行，Parquet 使用全表统计。"""
+    suffix = path.suffix.lower()
+    if suffix == ".parquet":
+        frame = pd.read_parquet(path)
+        return frame if limit is None else frame.head(limit)
+    rows = 1000 if limit is None else limit
+    if suffix == ".jsonl":
+        return pd.read_json(path, lines=True, nrows=rows)
+    return pd.read_csv(path, sep="\t" if suffix == ".tsv" else ",", nrows=rows)
 
 
 class DatasetInspector:
@@ -82,7 +94,6 @@ class DatasetInspector:
             invalid_geometry_count=invalid,
         )
         return Dataset(
-            id=new_id("ds"),
             name=name or path.stem,
             kind=DatasetKind.VECTOR,
             path=str(path),
@@ -126,12 +137,7 @@ class DatasetInspector:
 
     def _inspect_table(self, path: Path, *, name: str | None) -> Dataset:
         try:
-            if path.suffix.lower() == ".tsv":
-                frame = pd.read_csv(path, sep="\t", nrows=1000)
-            elif path.suffix.lower() == ".jsonl":
-                frame = pd.read_json(path, lines=True, nrows=1000)
-            else:
-                frame = pd.read_csv(path, nrows=1000) if path.suffix.lower() != ".parquet" else pd.read_parquet(path)
+            frame = read_table_rows(path)
         except Exception as exc:
             raise GISFailure("TABLE_READ_FAILED", f"无法读取表格数据：{exc}", category="DATA") from exc
         return Dataset(

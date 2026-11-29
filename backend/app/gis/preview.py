@@ -10,7 +10,6 @@ from typing import Any
 
 import geopandas as gpd
 import numpy as np
-import pandas as pd
 import rasterio
 from PIL import Image, ImageOps
 from pydantic import BaseModel, ConfigDict, Field
@@ -18,6 +17,7 @@ from rasterio.enums import ColorInterp, Resampling
 
 from app.core.models import Dataset, DatasetKind
 from app.execution.sandbox.manager import WorkspaceManager
+from app.gis.dataset.inspector import read_table_rows
 
 
 class DatasetPreview(BaseModel):
@@ -122,14 +122,15 @@ class DatasetPreviewService:
                 rgba[in_palette] = palette[values[in_palette].astype(np.intp)]
                 note = "第 1 波段 · 文件内置色表"
             else:
-                for channel in range(3):
-                    band = pixels.data[channel if len(indexes) == 3 else 0]
+                for channel, band in enumerate(pixels.data):
                     if len(indexes) == 3 and band.dtype == np.uint8:
                         rgba[:, :, channel] = band
                     elif np.any(valid):
                         values = band[valid].astype(np.float64)
                         low, high = values.min(), values.max()
                         rgba[:, :, channel][valid] = np.clip((values - low) / (high - low) * 255, 0, 255).astype(np.uint8) if high > low else 127
+                if len(indexes) == 1:
+                    rgba[:, :, 1:3] = rgba[:, :, :1]
                 note = "RGB 波段" if len(indexes) == 3 else "第 1 波段 · 灰度拉伸（按预览样本）"
             if ColorInterp.alpha in source.colorinterp:
                 alpha = source.read(source.colorinterp.index(ColorInterp.alpha) + 1, out_shape=(height, width), resampling=Resampling.nearest)
@@ -150,13 +151,7 @@ class DatasetPreviewService:
             )
 
     def _table(self, dataset: Dataset, path: Path, source_crs: str | None, limit: int, max_fields: int, max_property_length: int) -> DatasetPreview:
-        if path.suffix.lower() == ".tsv":
-            frame = pd.read_csv(path, sep="\t", nrows=limit)
-        elif path.suffix.lower() == ".jsonl":
-            frame = pd.read_json(path, lines=True, nrows=limit)
-        else:
-            frame = pd.read_csv(path, nrows=limit) if path.suffix.lower() != ".parquet" else pd.read_parquet(path).head(limit)
-        frame = frame.iloc[:, :max_fields]
+        frame = read_table_rows(path, limit=limit).iloc[:, :max_fields]
         rows = _compact_json(frame.to_dict(orient="records"), max_property_length)
         feature_count = dataset.schema.feature_count if dataset.schema else None
         return DatasetPreview(
