@@ -103,11 +103,9 @@ class ContextBuilder:
         append_request: bool = True,
         count_tokens: Callable[[str], int] = estimate_tokens,
     ) -> list[dict[str, Any]]:
-        messages: list[dict[str, Any]] = [{"role": "system", "content": SYSTEM_PROMPT}]
         if run is not None and run.parent_run_id:
             return self._child_messages(request, run, protocol_messages, append_request)
-        # 只扩展主 Agent 的系统消息；复用既有恢复重建和审核规则过滤。
-        messages[0]["content"] += "\n\n" + MAIN_AGENT_DELEGATION_GUIDANCE
+        messages: list[dict[str, Any]] = [{"role": "system", "content": SYSTEM_PROMPT + "\n\n" + MAIN_AGENT_DELEGATION_GUIDANCE}]
         if self.skills is not None and (catalog := self.skills.prompt_message()) is not None:
             messages.append(catalog)
         memory, persisted = self.conversation_memory.load_context(
@@ -199,7 +197,7 @@ class ContextBuilder:
         if profile is not None:
             context["user_profile"] = profile
         context.update(self._conversation_memory_context(request, memory))
-        context.update(self._conversation_execution_context(request, run))
+        context.update(self._conversation_execution_context(request))
         context.update(self._run_resource_context(request, run))
         return context
 
@@ -231,31 +229,26 @@ class ContextBuilder:
             }
         return context
 
-    def _conversation_execution_context(self, request: AgentRequest, run: Run | None) -> dict[str, Any]:
+    def _conversation_execution_context(self, request: AgentRequest) -> dict[str, Any]:
         """跨 Run 只提供核验后的执行目录；原始输出留在来源 ToolResult/Checkpoint。"""
 
         records = []
         for run_id in dict.fromkeys(request.referenced_run_ids):
+            remaining = self.recent_tool_results - len(records)
+            if remaining == 0:
+                break
             source = self.store.get_run(run_id)
             if (source is None or source.conversation_id != request.conversation_id
                     or not self._run_visible(run_id, request)):
                 continue
             records.extend(self.store.list_tool_results_for_conversation(
                 request.conversation_id, user_id=request.user_id,
-                run_id=run_id, limit=self.recent_tool_results,
+                run_id=run_id, limit=remaining,
             ))
-        records = records[:self.recent_tool_results]
         executions = []
         for call, result in reversed(records):
             if call.run_id is None or not self._run_visible(call.run_id, request):
                 continue
-            error = None
-            if result.error is not None:
-                error = {
-                    "code": result.error.code,
-                    "category": result.error.category.value,
-                    "message": result.error.message,
-                }
             executions.append(
                 {
                     "source_run_id": call.run_id,
@@ -266,7 +259,7 @@ class ContextBuilder:
                     "dataset_ids": self._visible_dataset_ids(result.datasets, request),
                     "artifact_ids": self._visible_artifact_ids(result.artifacts, request),
                     "warnings": result.warnings,
-                    "error": error,
+                    "error": result.error.model_dump(mode="json", include={"code", "category", "message"}) if result.error else None,
                     "result_body_available": result.output is not None,
                     "result_reference": {"run_id": call.run_id, "tool_call_id": call.id},
                 }

@@ -37,6 +37,10 @@ class ToolRegistry:
     def names(self) -> tuple[str, ...]:
         return tuple(sorted(self._tools))
 
+    def metadata_for(self, name: str) -> ToolMetadata | None:
+        tool = self._tools.get(name)
+        return tool.metadata if tool else None
+
     def deferred_names(self) -> tuple[str, ...]:
         return tuple(sorted(self._deferred))
 

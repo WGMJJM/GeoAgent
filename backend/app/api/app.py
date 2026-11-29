@@ -528,23 +528,16 @@ def create_app(application: Application | None = None) -> FastAPI:
     return api
 
 
-def _request_from_body(body: AskBody, *, conversation_id: str | None = None, user_id: str | None = None) -> AgentRequest:
+def _request_from_body(body: AskBody, *, user_id: str) -> AgentRequest:
     return AgentRequest(
         user_input=body.message,
-        conversation_id=conversation_id or body.conversation_id or new_id("conv"),
+        conversation_id=body.conversation_id or new_id("conv"),
         user_id=user_id,
-        model_profile=body.model_profile,
-        reasoning_effort=body.reasoning_effort,
-        dataset_ids=body.dataset_ids,
-        attachment_ids=body.attachment_ids,
-        referenced_run_ids=body.referenced_run_ids,
-        reply_to_run_id=body.reply_to_run_id,
-        related_task_id=body.related_task_id,
-        task_relation=body.task_relation,
-        context=body.context,
+        **body.model_dump(exclude={"message", "conversation_id"}),
     )
 
 
 def _ensure_body_conversation_access(geoagent: Application, body: AskBody, user: User) -> None:
-    if body.conversation_id and geoagent.store.get_conversation(body.conversation_id) is not None and geoagent.store.get_conversation_for_user(body.conversation_id, user.id) is None:
+    conversation = geoagent.store.get_conversation(body.conversation_id) if body.conversation_id else None
+    if conversation is not None and conversation.user_id != user.id:
         raise HTTPException(status_code=404, detail="conversation not found")

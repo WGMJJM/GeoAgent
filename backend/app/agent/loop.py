@@ -1052,7 +1052,8 @@ class AgentLoop:
         for _, name, status, attempt in records:
             if status is ToolExecutionStatus.RUNNING:
                 return True
-            if name == "memory.remember" or (name in self.registry.names() and not self.registry.get(name).metadata.requires_completion_review):
+            metadata = self.registry.metadata_for(name)
+            if name == "memory.remember" or (metadata and not metadata.requires_completion_review):
                 exempt_attempts += attempt
         return run.tool_call_count > exempt_attempts
 

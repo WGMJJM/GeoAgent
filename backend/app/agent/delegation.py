@@ -471,10 +471,8 @@ class DelegationCoordinator:
             AgentResultStatus.BLOCKED: TaskStatus.WAITING,
         }[status]
         error = ToolError(code=child.error, message=child.error) if child.error else None
-        if any(
-            state is ToolExecutionStatus.RUNNING
-            for _, state, _ in self.store.list_tool_calls(child.id)
-        ):
+        calls = self.store.list_tool_calls(child.id)
+        if any(state is ToolExecutionStatus.RUNNING for _, state, _ in calls):
             error = ToolError(
                 code="SIDE_EFFECT_UNCERTAIN",
                 category=ErrorCategory.EXECUTION,
@@ -482,23 +480,19 @@ class DelegationCoordinator:
             )
         outputs, artifacts, metrics, sources, warnings = {}, [], {}, {}, []
         by_tool: dict[str, set[str]] = {}
-        successful = 0
+        successful = False
         partial = False
-        for call, _, value in self.store.list_tool_calls(child.id):
+        for call, _, value in calls:
             if value is None:
                 continue
             if value.error:
                 error = value.error
             if value.status not in {ToolStatus.SUCCESS, ToolStatus.PARTIAL_SUCCESS}:
                 continue
-            successful += 1
+            successful = True
             partial = partial or value.status is ToolStatus.PARTIAL_SUCCESS
-            metadata = (
-                self.loop.registry.get(call.name).metadata
-                if call.name in self.loop.registry.names()
-                else None
-            )
-            verified_ids = []
+            metadata = self.loop.registry.metadata_for(call.name)
+            has_dataset_output = False
             for identifier in value.datasets:
                 dataset = self.store.get_dataset_for_user(identifier, user_id)
                 if dataset is None:
@@ -507,7 +501,7 @@ class DelegationCoordinator:
                     )
                     status, execution_status = AgentResultStatus.FAILED, TaskStatus.FAILED
                 elif dataset.created_by_run_id == child.id:
-                    verified_ids.append(identifier)
+                    has_dataset_output = True
                     outputs[identifier] = DatasetOutputRef(
                         dataset_id=identifier, source_dataset_ids=dataset.source_dataset_ids
                     )
@@ -519,13 +513,12 @@ class DelegationCoordinator:
                         code="UNVERIFIED_ARTIFACT_OUTPUT", message="工具产物不存在或来源不匹配。"
                     )
                     status, execution_status = AgentResultStatus.FAILED, TaskStatus.FAILED
-                else:
-                    if identifier not in artifacts:
-                        artifacts.append(identifier)
+                elif identifier not in artifacts:
+                    artifacts.append(identifier)
             if (
                 metadata
                 and metadata.dataset_output_policy is DatasetOutputPolicy.REQUIRED
-                and not verified_ids
+                and not has_dataset_output
             ):
                 error = ToolError(
                     code="REQUIRED_DATASET_OUTPUT_MISSING",

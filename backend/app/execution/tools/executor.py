@@ -83,9 +83,9 @@ class ToolExecutor:
             if result.status in {ToolStatus.SUCCESS, ToolStatus.PARTIAL_SUCCESS}:
                 self.recovery.clear(call.run_id)
                 return result
-            registered = self.registry.get(call.name) if call.name in self.registry.names() else None
-            safe = bool(registered and registered.metadata.supports_retry
-                        and self.policy.authorize(registered.metadata, call.arguments).allowed)
+            metadata = self.registry.metadata_for(call.name)
+            safe = bool(metadata and metadata.supports_retry
+                        and self.policy.authorize(metadata, call.arguments).allowed)
             retryable = (safe and result.status is ToolStatus.FAILED
                          and (result.retryable or result.error is not None and result.error.retryable)
                          and (result.error is None or result.error.code != "SIDE_EFFECT_UNCERTAIN")
